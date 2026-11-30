@@ -454,7 +454,7 @@ per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
       ONBOARDING, RELEASING, `rsearch.example.toml`, HA compose + comments;
       1.0 upgrade notes (fresh start + wipe storage, 3 voters, NTP, token
       required, backup/restore).
-- [ ] 15.10 Verification: suite single + 3-voter via learner; kill -9 between
+- [x] 15.10 Verification (2026-11-30; HA compose suite and bench not run — see below): suite single + 3-voter via learner; kill -9 between
       append/apply; HA compose with no Postgres (leader kill mid-`_bulk` and
       mid-merge: no lost/dup docs, no double-published merge, no repair storm);
       1/3 and 2/3 voter loss; fresh-learner auth; concurrent `_id` updates via
@@ -462,6 +462,13 @@ per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
       cross-node scroll; restore + force-new-cluster drills; `cargo deny`, FIPS +
       UBI images; bench (replicated + s3): `_bulk`, search p50/p99, raft
       commits/s, reconcile log volume, snapshot transfer at millions of rows.
+      Done: unit + single-node + in-process cluster suites (forwarding,
+      learner join, failover fencing, snapshot catch-up, minority refusal,
+      backup/restore/force-new-cluster); run-document-mode / run-compat /
+      run-mapping-compat / run-replicated / run-cluster scripts all pass on a
+      release build; live 3-process kill-the-leader run. Not run: the HA
+      compose suite (its `down -v` would wipe this host's live rsearch-ha
+      volumes), the bench comparison, FIPS/UBI image builds.
 
 ## Deferred (explicitly out of v1)
 

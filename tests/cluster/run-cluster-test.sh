@@ -118,7 +118,9 @@ say "PASS: surviving searcher unaffected"
 # ---------- ingest death + WAL replay ----------
 say "TEST: ingest node killed with unflushed docs; WAL replays on restart"
 # Long batch window so docs sit in memory + WAL when we kill.
-env RSEARCH_INGEST__MAX_BATCH_SECS=60 "${CLUSTER_ENV[@]}" \
+# Balancing off: with the cluster token, _bulk batches would otherwise be
+# handed to another ingest node and nothing would be left to replay.
+env RSEARCH_INGEST__MAX_BATCH_SECS=60 RSEARCH_INGEST__BALANCE_BULK=false "${CLUSTER_ENV[@]}" \
   RSEARCH_NODE__ID=ingest-3 RSEARCH_NODE__DATA_DIR="$LOGDIR/ingest-3" \
   RSEARCH_NODE__ADVERTISE_ADDR=http://127.0.0.1:9213 \
   RSEARCH_HTTP__BIND_ADDR=127.0.0.1:9213 \
@@ -135,7 +137,7 @@ kill -9 "${PIDS[ingest-3]}"; unset 'PIDS[ingest-3]'   # acked but unflushed
 pause 1
 [ "$(count_docs 9222 clogs)" = "200" ] || fail "docs flushed before kill — test invalid"
 # Restart with a short window: WAL replay must recover the 50 docs.
-start_node ingest-3 9213 ingest
+start_node ingest-3 9213 ingest RSEARCH_INGEST__BALANCE_BULK=false
 wait_health 9213 || fail "ingest-3 restart unhealthy"
 for i in $(seq 1 30); do
   [ "$(count_docs 9222 clogs)" = "250" ] && break; pause 1
