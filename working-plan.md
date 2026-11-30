@@ -425,13 +425,17 @@ per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
       contexts stay replicated (linearizable get/list) for clear-scroll parity;
       HTTP binds first behind a swappable router so peers reach the metastore
       RPCs while the node starts; Postgres code, migrations and sqlx removed.
-- [ ] 15.5 Multi-node: openraft network over `/_rsearch/internal/raft/*`, write
+- [x] 15.5 Multi-node: openraft network over `/_rsearch/internal/raft/*`, write
       forwarding (`/_rsearch/internal/meta/write`, never for fenced commands),
       join/bootstrap, cluster-uuid header, voter/learner admin endpoints,
       2/4-voter refusal, token + advertise addr required on all multi-node
       clusters, readiness gate (503), read-index RPC for learners, RYW
-      (write returns log index), refresh-wait fan-out.
-- [ ] 15.6 Liveness: leader-held heartbeats, liveness map in heartbeat replies
+      (write returns log index), refresh-wait fan-out (`sync_cluster` after
+      `_refresh` / `?refresh`), admin endpoints `/_rsearch/cluster/metastore`,
+      `/_rsearch/cluster/voters/{id}`, `/_rsearch/cluster/members/{id}`.
+      In-process cluster tests (forwarding, learner join, failover fencing,
+      snapshot catch-up, minority refusal) + a live 3-process run.
+- [x] 15.6 Liveness: leader-held heartbeats, liveness map in heartbeat replies
       cached on every node, durable registry (`RegisterNode`/`TouchNodes`),
       new-leader hold for repair/expire/stray/drain.
 - [ ] 15.7 Backup & DR: `meta-backup/` on voters (+ `_meta-backup/` on s3,

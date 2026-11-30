@@ -138,3 +138,48 @@ pub async fn put_retention(
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
+
+/// GET /_rsearch/cluster/metastore — this node's view of the metastore's
+/// Raft group: term, leader, voters, learners, commit/applied indexes.
+pub async fn metastore_status(State(state): State<AppState>) -> Response {
+    Json(state.metastore.cluster_status()).into_response()
+}
+
+/// POST /_rsearch/cluster/voters/{id} — promote a learner (a control-role
+/// node that joined) to a voter. The resulting voter count must be odd.
+pub async fn promote_voter(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    membership_change(state, id, "metastore_voter_promote", |ms, id| Box::pin(async move { ms.promote_voter(&id).await })).await
+}
+
+/// DELETE /_rsearch/cluster/voters/{id} — demote a voter to learner (the
+/// remaining voter count must be odd).
+pub async fn demote_voter(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    membership_change(state, id, "metastore_voter_demote", |ms, id| Box::pin(async move { ms.demote_voter(&id).await })).await
+}
+
+/// DELETE /_rsearch/cluster/members/{id} — remove a node from the
+/// metastore group (replacing a dead node). Its id must never be reused.
+pub async fn remove_member(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    membership_change(state, id, "metastore_member_remove", |ms, id| Box::pin(async move { ms.remove_member(&id).await })).await
+}
+
+type MembershipFuture = std::pin::Pin<Box<dyn std::future::Future<Output = rsearch_metastore::MetastoreResult<()>> + Send>>;
+
+async fn membership_change(
+    state: AppState,
+    id: String,
+    event: &str,
+    op: impl FnOnce(rsearch_metastore::Metastore, String) -> MembershipFuture,
+) -> Response {
+    match op(state.metastore.clone(), id.clone()).await {
+        Ok(()) => {
+            state.audit(event, &id, "operator request").await;
+            Json(json!({"acknowledged": true, "node": id, "metastore": state.metastore.cluster_status()}))
+                .into_response()
+        }
+        Err(rsearch_metastore::MetastoreError::Invalid(m) | rsearch_metastore::MetastoreError::Config(m)) => {
+            err(StatusCode::BAD_REQUEST, &m)
+        }
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}

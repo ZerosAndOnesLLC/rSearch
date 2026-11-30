@@ -29,6 +29,9 @@ pub struct AppState {
     /// creates it (issue #87).
     pub auto_create_index: Arc<String>,
     pub cors_allow_origin: String,
+    /// How long `?refresh` / `_refresh` waits for every live node's
+    /// metastore replica to apply what the flush published.
+    pub refresh_sync_timeout: std::time::Duration,
     /// Peer-transfer state, present only on replicated-backend nodes.
     pub internal: Option<Arc<crate::internal_api::InternalState>>,
     /// Bulk handoff between ingest peers (#19). Present on ingest nodes
@@ -85,6 +88,9 @@ impl AppState {
             allow_insecure_webhooks: config.control.allow_insecure_webhooks,
             auto_create_index: Arc::new(config.ingest.auto_create_index.clone()),
             cors_allow_origin: config.http.cors_allow_origin.clone(),
+            refresh_sync_timeout: std::time::Duration::from_millis(
+                config.metastore.refresh_wait_timeout_ms,
+            ),
             internal: None,
             bulk_forward: None,
             refresh_peers: None,

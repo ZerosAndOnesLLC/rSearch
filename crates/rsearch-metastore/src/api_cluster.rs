@@ -70,6 +70,51 @@ impl Metastore {
         }
     }
 
+    /// Wait (up to `timeout`) until every live node — this one and each
+    /// peer seen within `live_secs` — has applied all metastore writes
+    /// acknowledged before the call. `_refresh` uses it so a search right
+    /// after it, on any node, sees what was just published. Returns the
+    /// ids of nodes that did not catch up in time.
+    pub async fn sync_cluster(&self, timeout: Duration, live_secs: f64) -> MetastoreResult<Vec<String>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let index = self.inner.node.cluster_read_index(timeout).await?;
+        let peers: Vec<(String, String)> = self
+            .live_nodes(live_secs)
+            .await?
+            .into_iter()
+            .filter(|n| n.id != self.inner.node.node_id)
+            .filter_map(|n| n.address.map(|a| (n.id, a)))
+            .collect();
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let body = serde_json::to_vec(&(index, left.as_millis() as u64))
+            .map_err(|e| MetastoreError::Storage(e.to_string()))?;
+        let transport = self.inner.node.transport().clone();
+        let calls = peers.into_iter().map(|(id, addr)| {
+            let transport = transport.clone();
+            let body = body.clone();
+            async move {
+                let applied = transport
+                    .post(&addr, &format!("{META_RPC_PREFIX}wait_applied"), body, left + Duration::from_secs(1))
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<u64>(&b).ok())
+                    .unwrap_or(0);
+                (id, applied)
+            }
+        });
+        let local = self.inner.node.wait_applied(index, left);
+        let (local, remote) = tokio::join!(local, futures::future::join_all(calls));
+        let mut lagging: Vec<String> = remote
+            .into_iter()
+            .filter(|(_, applied)| *applied < index)
+            .map(|(id, _)| id)
+            .collect();
+        if local.is_err() {
+            lagging.push(self.inner.node.node_id.clone());
+        }
+        Ok(lagging)
+    }
+
     /// Promote a learner to voter (the new voter count must be odd).
     pub async fn promote_voter(&self, node_id: &str) -> MetastoreResult<()> {
         self.admin(AdminOp::Promote(node_id.to_string())).await

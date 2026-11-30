@@ -444,16 +444,16 @@ impl RaftNode {
 
     // ---- reads ----
 
-    /// Make the next local read linearizable: confirm the read index with
-    /// the leader (a quorum round-trip) and wait until it is applied here.
-    pub(crate) async fn linearize(&self, timeout: Duration) -> MetastoreResult<()> {
+    /// The leader-confirmed read index (a quorum round-trip): every write
+    /// acknowledged before this call is at or below it.
+    pub(crate) async fn cluster_read_index(&self, timeout: Duration) -> MetastoreResult<u64> {
         let deadline = Instant::now() + timeout;
         loop {
             let (is_leader, _, _) = self.leadership();
             if is_leader {
-                match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
-                    Ok(_) => return Ok(()),
-                    Err(e) if Instant::now() >= deadline => return Err(unavailable(e)),
+                match self.read_index().await {
+                    Ok(index) => return Ok(index),
+                    Err(e) if Instant::now() >= deadline => return Err(e),
                     Err(_) => {}
                 }
             } else if let Some((leader, addr)) = self.leader_addr() {
@@ -465,19 +465,24 @@ impl RaftNode {
                 .map_err(unavailable)?;
                 let path = format!("{META_RPC_PREFIX}read_index");
                 match self.transport.post(&addr, &path, body, remaining(deadline)).await {
-                    Ok(resp) => {
-                        let index: u64 = serde_json::from_slice(&resp).map_err(unavailable)?;
-                        return self.wait_applied(index, remaining(deadline)).await;
-                    }
+                    Ok(resp) => return serde_json::from_slice(&resp).map_err(unavailable),
                     Err(e) if Instant::now() >= deadline => return Err(unavailable(e)),
                     Err(_) => {}
                 }
             }
             if Instant::now() >= deadline {
-                return Err(unavailable("no metastore leader for a linearizable read"));
+                return Err(unavailable("no metastore leader for a read index"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Make the next local read linearizable: confirm the read index with
+    /// the leader and wait until it is applied here.
+    pub(crate) async fn linearize(&self, timeout: Duration) -> MetastoreResult<()> {
+        let deadline = Instant::now() + timeout;
+        let index = self.cluster_read_index(timeout).await?;
+        self.wait_applied(index, remaining(deadline)).await
     }
 
     /// The leader's confirmed read index (leader only).
@@ -639,6 +644,14 @@ impl RaftNode {
                     .map_err(|e| RpcFailure::new(500, e)),
                     Err(e) => Err(RpcFailure::new(503, e)),
                 }
+            }
+            "wait_applied" => {
+                let (index, timeout_ms): (u64, u64) =
+                    serde_json::from_slice(body).map_err(|e| RpcFailure::new(400, e))?;
+                let _ = self
+                    .wait_applied(index, Duration::from_millis(timeout_ms.min(60_000)))
+                    .await;
+                serde_json::to_vec(&self.applied_index()).map_err(|e| RpcFailure::new(500, e))
             }
             "read_index" => {
                 let env: Envelope<()> = serde_json::from_slice(body).map_err(|e| RpcFailure::new(400, e))?;

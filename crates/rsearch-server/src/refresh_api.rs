@@ -225,6 +225,9 @@ async fn refresh(
             }
         }
     };
+    if !to_flush.is_empty() {
+        sync_replicas(&state).await;
+    }
     let total = targets.len();
     Json(json!({
         "_shards": {"total": total, "successful": total - failed, "failed": failed}
@@ -265,6 +268,21 @@ fn resolve_targets<'a>(
     targets.sort_by(|a, b| a.name.cmp(&b.name));
     targets.dedup_by(|a, b| a.name == b.name);
     Ok(targets)
+}
+
+/// After a flush published splits: wait (bounded) until every live node's
+/// metastore replica has applied them, so a search right after the
+/// refresh — on whichever node serves it — sees the documents.
+pub async fn sync_replicas(state: &AppState) {
+    match state
+        .metastore
+        .sync_cluster(state.refresh_sync_timeout, PEER_STALE_SECS)
+        .await
+    {
+        Ok(lagging) if lagging.is_empty() => {}
+        Ok(lagging) => warn!(nodes = ?lagging, "refresh: metastore replicas still catching up"),
+        Err(e) => warn!(error = %e, "refresh: could not sync metastore replicas"),
+    }
 }
 
 /// Flush `streams` on this node and on every live ingest peer, in

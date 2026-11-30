@@ -145,6 +145,15 @@ pub fn router(state: AppState) -> Router {
             "/_rsearch/nodes/{id}/drain",
             post(crate::admin_api::drain_node).delete(crate::admin_api::undrain_node),
         )
+        .route("/_rsearch/cluster/metastore", get(crate::admin_api::metastore_status))
+        .route(
+            "/_rsearch/cluster/voters/{id}",
+            post(crate::admin_api::promote_voter).delete(crate::admin_api::demote_voter),
+        )
+        .route(
+            "/_rsearch/cluster/members/{id}",
+            axum::routing::delete(crate::admin_api::remove_member),
+        )
         .route("/_rsearch/login", post(crate::auth_api::login))
         .route("/_rsearch/alerts", get(crate::alerts_api::list_alerts))
         .route(
