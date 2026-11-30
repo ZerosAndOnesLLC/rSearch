@@ -58,6 +58,14 @@ pub(crate) struct WriteOutcome {
     pub(crate) log_index: u64,
 }
 
+/// Identity a node reports to seeds probing it.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct WhoAmI {
+    pub(crate) node_id: String,
+    /// Empty until the node belongs to a cluster.
+    pub(crate) cluster_uuid: String,
+}
+
 /// Join request (learner admission).
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct JoinRequest {
@@ -103,6 +111,11 @@ pub(crate) struct RaftNode {
     transport: Arc<dyn PeerTransport>,
     cluster: ClusterId,
     meta_dir: PathBuf,
+    /// An empty node may adopt the cluster id from inbound Raft traffic
+    /// only while it is a non-initializing initial voter that found no
+    /// formed cluster among its seeds (a genuine fresh formation). A wiped
+    /// node of an existing cluster must rejoin through `join` instead.
+    adopt_allowed: std::sync::atomic::AtomicBool,
     /// Raft's own runtime, so merge/search load cannot starve heartbeats.
     runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
 }
@@ -155,6 +168,26 @@ fn validate_formation(opts: &RaftOptions) -> MetastoreResult<()> {
     Ok(())
 }
 
+/// Remove partial files a crash or cancelled transfer left behind.
+fn cleanup_leftovers(meta_dir: &Path) {
+    let remove_matching = |dir: &Path, pred: &dyn Fn(&str) -> bool| {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if pred(&name) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    };
+    remove_matching(&meta_dir.join("snapshots"), &|n| {
+        n.starts_with("incoming-") || n.starts_with("building") || n.ends_with(".tmp")
+    });
+    remove_matching(meta_dir, &|n| {
+        n.starts_with("incoming-backup-") || n.ends_with(".redb.installing")
+    });
+}
+
 fn read_id_file(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(s) => Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty())),
@@ -190,6 +223,7 @@ impl RaftNode {
             read_id_file(&opts.meta_dir.join("cluster_uuid"))?.unwrap_or_default(),
         ));
 
+        cleanup_leftovers(&opts.meta_dir);
         let store = StateStore::open(&opts.meta_dir.join("state.redb"))?;
         let log_store = LogStore::open(&opts.meta_dir.join("raft.redb"))?;
         let sm = StateMachine::new(store.clone(), &opts.meta_dir.join("snapshots"))?;
@@ -229,6 +263,7 @@ impl RaftNode {
             transport,
             cluster,
             meta_dir: opts.meta_dir.clone(),
+            adopt_allowed: std::sync::atomic::AtomicBool::new(false),
             runtime: std::sync::Mutex::new(Some(runtime)),
         };
         if !node.raft.is_initialized().await.map_err(unavailable)? && !node.force_bootstrap() {
@@ -265,6 +300,7 @@ impl RaftNode {
             members.insert(self.node_id.clone(), MetaNode { addr: self.addr.clone() });
             self.raft.initialize(members).await.map_err(unavailable)?;
             if forced {
+                self.seal_recovered_state().await?;
                 std::fs::remove_file(self.meta_dir.join(crate::offline::FORCE_BOOTSTRAP))?;
                 warn!(
                     node = %self.node_id,
@@ -287,8 +323,20 @@ impl RaftNode {
     /// voter's address through the seeds and initializes; the others wait
     /// to be contacted (adopting the cluster id from the first envelope).
     async fn bootstrap_voters(&self, opts: &RaftOptions) -> MetastoreResult<()> {
+        // initial_voters only forms a brand-new cluster. An empty node whose
+        // seeds already belong to one (its meta/ was wiped, or it was added
+        // later) must join instead of forming a second, empty cluster.
+        if self.formed_cluster_among_seeds(opts).await.is_some() {
+            warn!(
+                node = %self.node_id,
+                "cluster.initial_voters lists this node but its seeds already form a cluster; \
+                 joining as a learner instead"
+            );
+            return self.join_via_seeds(opts).await;
+        }
         let lowest = opts.initial_voters.iter().min().cloned().unwrap_or_default();
         if lowest != self.node_id {
+            self.adopt_allowed.store(true, std::sync::atomic::Ordering::Release);
             info!(node = %self.node_id, initializer = %lowest, "waiting for the initial voter to form the cluster");
             return Ok(());
         }
@@ -296,10 +344,16 @@ impl RaftNode {
         members.insert(self.node_id.clone(), MetaNode { addr: self.addr.clone() });
         while members.len() < opts.initial_voters.len() {
             for seed in &opts.seed_nodes {
-                if let Ok(id) = self.whoami(seed).await
-                    && opts.initial_voters.contains(&id)
-                {
-                    members.entry(id).or_insert_with(|| MetaNode { addr: seed.clone() });
+                if let Ok(who) = self.whoami(seed).await {
+                    if !who.cluster_uuid.is_empty() {
+                        warn!(seed = %seed, "a seed already belongs to a cluster; joining it instead");
+                        return self.join_via_seeds(opts).await;
+                    }
+                    if opts.initial_voters.contains(&who.node_id) {
+                        members
+                            .entry(who.node_id)
+                            .or_insert_with(|| MetaNode { addr: seed.clone() });
+                    }
                 }
             }
             if members.len() >= opts.initial_voters.len() {
@@ -319,10 +373,62 @@ impl RaftNode {
         Ok(())
     }
 
-    async fn whoami(&self, addr: &str) -> Result<String, TransportError> {
+    async fn whoami(&self, addr: &str) -> Result<WhoAmI, TransportError> {
         let path = format!("{META_RPC_PREFIX}whoami");
         let body = self.transport.post(addr, &path, Vec::new(), Duration::from_secs(5)).await?;
-        Ok(String::from_utf8_lossy(&body).trim().to_string())
+        serde_json::from_slice(&body).map_err(|e| TransportError::Unreachable(e.to_string()))
+    }
+
+    /// The cluster id of the first reachable seed that already belongs to
+    /// a cluster, if any.
+    async fn formed_cluster_among_seeds(&self, opts: &RaftOptions) -> Option<String> {
+        for seed in &opts.seed_nodes {
+            if let Ok(who) = self.whoami(seed).await
+                && who.node_id != self.node_id
+                && !who.cluster_uuid.is_empty()
+            {
+                return Some(who.cluster_uuid);
+            }
+        }
+        None
+    }
+
+    /// After a forced (recovery) bootstrap the recovered rows exist only in
+    /// this node's state, in no log entry. Snapshot them and purge the log
+    /// so every node that joins later must install the snapshot instead of
+    /// replaying an incomplete log onto an empty replica.
+    async fn seal_recovered_state(&self) -> MetastoreResult<()> {
+        let last = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0);
+        let timeout = Some(Duration::from_secs(120));
+        self.raft
+            .wait(timeout)
+            .applied_index_at_least(Some(last), "recovered state applied")
+            .await
+            .map_err(unavailable)?;
+        self.raft.trigger().snapshot().await.map_err(unavailable)?;
+        self.raft
+            .wait(timeout)
+            .metrics(
+                |m| m.snapshot.as_ref().is_some_and(|s| s.index >= last),
+                "recovered state snapshotted",
+            )
+            .await
+            .map_err(unavailable)?;
+        self.raft.trigger().purge_log(last).await.map_err(unavailable)?;
+        self.raft
+            .wait(timeout)
+            .metrics(
+                |m| m.purged.as_ref().is_some_and(|p| p.index >= last),
+                "log purged through the recovered state",
+            )
+            .await
+            .map_err(unavailable)?;
+        Ok(())
     }
 
     /// Ask the seeds (any member forwards to the leader) to add this node
@@ -395,6 +501,8 @@ impl RaftNode {
     /// applied locally, so the caller reads its own write.
     pub(crate) async fn write(&self, mut req: Request, timeout: Duration) -> MetastoreResult<Reply> {
         let deadline = Instant::now() + timeout;
+        // One id for every attempt of this write (see Request::req_id).
+        req.req_id.get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string());
         loop {
             req.now_ms = now_ms();
             match self.raft.client_write(req.clone()).await {
@@ -519,14 +627,30 @@ impl RaftNode {
         Ok(())
     }
 
-    /// Promote learners to voters / demote voters, keeping the voter count
-    /// odd.
-    pub(crate) async fn set_voters(&self, voters: std::collections::BTreeSet<String>) -> MetastoreResult<()> {
-        if voters.is_empty() || voters.len() % 2 == 0 {
-            return Err(MetastoreError::Config(format!(
-                "refusing {} voters: use an odd count (1, 3, 5, 7)",
-                voters.len()
-            )));
+    /// Replace the voter set (joint consensus makes a multi-node change
+    /// safe in one call). `require_odd` refuses even targets; single-step
+    /// changes pass false, since growing 1 -> 3 or replacing a voter must
+    /// cross an even count.
+    pub(crate) async fn set_voters(
+        &self,
+        voters: std::collections::BTreeSet<String>,
+        require_odd: bool,
+    ) -> MetastoreResult<()> {
+        if voters.is_empty() {
+            return Err(MetastoreError::Config("refusing an empty voter set".into()));
+        }
+        if voters.len() % 2 == 0 {
+            if require_odd {
+                return Err(MetastoreError::Config(format!(
+                    "refusing {} voters: use an odd count (1, 3, 5, 7)",
+                    voters.len()
+                )));
+            }
+            warn!(
+                voters = voters.len(),
+                "metastore now has an even number of voters (no extra fault tolerance); \
+                 finish the change to an odd count"
+            );
         }
         self.raft
             .change_membership(voters, true)
@@ -535,6 +659,29 @@ impl RaftNode {
                 Some(_) => MetastoreError::NotLeader,
                 None => unavailable(e),
             })?;
+        Ok(())
+    }
+
+    /// Record a member's new advertised address (it changed its
+    /// `node.advertise_addr`, e.g. after enabling TLS). Leader only.
+    pub(crate) async fn update_node_addr(&self, node_id: &str, addr: &str) -> MetastoreResult<()> {
+        use openraft::ChangeMembers;
+        let m = self.raft.metrics().borrow_watched().clone();
+        let current = m.membership_config.membership().get_node(&node_id.to_string()).cloned();
+        match current {
+            Some(node) if node.addr != addr => {}
+            _ => return Ok(()),
+        }
+        let mut nodes = BTreeMap::new();
+        nodes.insert(node_id.to_string(), MetaNode { addr: addr.to_string() });
+        self.raft
+            .change_membership(ChangeMembers::SetNodes(nodes), false)
+            .await
+            .map_err(|e| match e.forward_to_leader() {
+                Some(_) => MetastoreError::NotLeader,
+                None => unavailable(e),
+            })?;
+        info!(node = node_id, addr, "updated a metastore member's address");
         Ok(())
     }
 
@@ -563,7 +710,17 @@ impl RaftNode {
         }
         let local = self.cluster_uuid();
         if local.is_empty() {
-            // An empty node adopts the cluster that contacts it first.
+            if !self.adopt_allowed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(RpcFailure::new(
+                    409,
+                    format!(
+                        "node '{}' has no metastore state; it must rejoin through \
+                         cluster.seed_nodes (remove it first if it was a voter)",
+                        self.node_id
+                    ),
+                ));
+            }
+            // A fresh initial voter adopts the forming cluster's id.
             if !env.cluster.is_empty() {
                 self.set_cluster(&env.cluster)
                     .map_err(|e| RpcFailure::new(500, e))?;
@@ -636,7 +793,11 @@ impl RaftNode {
     /// Handle `/_rsearch/internal/meta/{kind}`.
     pub(crate) async fn handle_meta_rpc(&self, kind: &str, body: &[u8]) -> Result<Vec<u8>, RpcFailure> {
         match kind {
-            "whoami" => Ok(self.node_id.clone().into_bytes()),
+            "whoami" => serde_json::to_vec(&WhoAmI {
+                node_id: self.node_id.clone(),
+                cluster_uuid: self.cluster_uuid(),
+            })
+            .map_err(|e| RpcFailure::new(500, e)),
             "write" => {
                 let env: Envelope<Request> =
                     serde_json::from_slice(body).map_err(|e| RpcFailure::new(400, e))?;
@@ -674,6 +835,20 @@ impl RaftNode {
                 let req: JoinRequest = serde_json::from_slice(body).map_err(|e| RpcFailure::new(400, e))?;
                 let (is_leader, _, _) = self.leadership();
                 if is_leader {
+                    // A joining node has no state. If its id is still a
+                    // voter, admitting it would put an amnesiac node in the
+                    // quorum (it could vote away committed entries).
+                    let m = self.raft.metrics().borrow_watched().clone();
+                    if m.membership_config.membership().voter_ids().any(|v| v == req.node_id) {
+                        return Err(RpcFailure::new(
+                            409,
+                            format!(
+                                "node '{}' is a voter whose metastore state was lost; remove it \
+                                 (DELETE /_rsearch/cluster/members/{}) and let it rejoin, then promote it",
+                                req.node_id, req.node_id
+                            ),
+                        ));
+                    }
                     self.add_learner(&req.node_id, &req.addr)
                         .await
                         .map_err(|e| RpcFailure::new(503, e))?;

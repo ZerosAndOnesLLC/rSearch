@@ -155,6 +155,51 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
     Ok(reply)
 }
 
+/// How long a request's reply is remembered for retry dedup.
+pub(crate) const REQUEST_DEDUP_MS: i64 = 600_000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredReply {
+    created_ms: i64,
+    reply: Reply,
+}
+
+/// Apply one replicated request appended in `appended_term`: fencing,
+/// retry dedup, then the command.
+pub(crate) fn apply_request<T: TxnMut>(
+    txn: &T,
+    req: &super::command::Request,
+    appended_term: u64,
+) -> StoreResult<Reply> {
+    use super::index::k_str;
+    use super::keys::KeyBuf;
+    use super::tables::{REQUESTS, REQUESTS_BY_TIME};
+    if let Some(id) = &req.req_id
+        && let Some(stored) = txn.get::<StoredReply>(REQUESTS, &k_str(id))?
+    {
+        return Ok(stored.reply);
+    }
+    let reply = match req.fence_term {
+        Some(proposed) if proposed != appended_term => Reply::Err(ApplyError::Fenced {
+            proposed,
+            appended: appended_term,
+        }),
+        _ => apply(txn, req.now_ms, &req.cmd)?,
+    };
+    if let Some(id) = &req.req_id {
+        txn.put(
+            REQUESTS,
+            &k_str(id),
+            &StoredReply {
+                created_ms: req.now_ms,
+                reply: reply.clone(),
+            },
+        )?;
+        txn.mark(REQUESTS_BY_TIME, &KeyBuf::new().i64(req.now_ms).str(id).into_vec())?;
+    }
+    Ok(reply)
+}
+
 /// Shorthand for a logical failure.
 pub(crate) fn fail(e: ApplyError) -> StoreResult<Reply> {
     Ok(Reply::Err(e))

@@ -21,6 +21,9 @@ const RETIRE_BATCH: u64 = 10_000;
 /// Upper bound on rows a purge examines in one command.
 const PURGE_SCAN_CAP: u64 = 100_000;
 
+/// META key: where the last tombstone purge stopped.
+const PURGE_CURSOR: &[u8] = b"cursor/purge_tombstones";
+
 pub(crate) fn live_stream<T: Txn>(txn: &T, name: &str) -> StoreResult<Option<StreamRow>> {
     let Some(raw) = txn.get_raw(STREAMS_BY_NAME, &k_str(name))? else {
         return Ok(None);
@@ -424,16 +427,27 @@ pub(crate) fn purge_tombstones<T: TxnMut>(
 ) -> StoreResult<Reply> {
     let cutoff = now.saturating_sub(grace_ms);
     let hi = KeyBuf::new().i64(cutoff).into_vec();
+    // Resume where the last purge stopped, so rows that cannot be purged
+    // yet (a split pins its stream's floor) don't hide everything behind
+    // them from every later purge.
+    let cursor = txn.get_raw(META, PURGE_CURSOR)?.filter(|c| c.as_slice() < hi.as_slice());
+    let lo = match &cursor {
+        Some(c) => std::ops::Bound::Excluded(c.as_slice()),
+        None => std::ops::Bound::Unbounded,
+    };
     let mut floors: BTreeMap<u64, Option<i64>> = BTreeMap::new();
     let mut victims: Vec<(u64, i64)> = Vec::new();
     let mut examined = 0u64;
+    let mut last_key: Option<Vec<u8>> = None;
+    let mut stopped_early = false;
     let mut err = None;
     txn.scan(
         TOMBSTONES_BY_CREATED,
-        std::ops::Bound::Unbounded,
+        lo,
         std::ops::Bound::Excluded(hi.as_slice()),
         &mut |k, _| {
             examined += 1;
+            last_key = Some(k.to_vec());
             let mut r = KeyReader::new(k);
             r.i64()?;
             let stream = r.u64()?;
@@ -454,11 +468,20 @@ pub(crate) fn purge_tombstones<T: TxnMut>(
             if floor.is_none_or(|f| seq <= f) {
                 victims.push((stream, seq));
             }
-            Ok((victims.len() as u64) < limit && examined < PURGE_SCAN_CAP)
+            let more = (victims.len() as u64) < limit && examined < PURGE_SCAN_CAP;
+            stopped_early = !more;
+            Ok(more)
         },
     )?;
     if let Some(e) = err {
         return Err(e);
+    }
+    match (stopped_early, &last_key) {
+        (true, Some(k)) => txn.put_raw(META, PURGE_CURSOR, k)?,
+        // Reached the end of the purgeable range: start over next time.
+        _ => {
+            txn.del(META, PURGE_CURSOR)?;
+        }
     }
     for (stream, seq) in &victims {
         let key = KeyBuf::new().u64(*stream).i64(*seq).into_vec();

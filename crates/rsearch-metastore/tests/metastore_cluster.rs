@@ -128,6 +128,13 @@ impl Cluster {
         ms
     }
 
+    async fn stop(&mut self, id: &str) {
+        if let Some(ms) = self.nodes.remove(id) {
+            ms.shutdown().await;
+        }
+        self.hub.nodes.lock().unwrap().remove(&addr(id));
+    }
+
     fn node(&self, id: &str) -> &Metastore {
         &self.nodes[id]
     }
@@ -209,8 +216,14 @@ async fn three_voters_replicate_forward_and_admit_a_learner() {
     n4.ensure_stream("from-learner").await.unwrap();
     assert!(c.node(&leader).get_stream("from-learner").await.is_ok());
 
-    // An even voter count is refused.
-    assert!(matches!(n4.promote_voter("n4").await, Err(MetastoreError::Unavailable(_)) | Err(MetastoreError::Config(_))));
+    // A whole-set change must land on an odd count; single steps may
+    // cross an even one (growing or replacing voters needs to).
+    let four: Vec<String> = ["n1", "n2", "n3", "n4"].iter().map(|s| s.to_string()).collect();
+    assert!(n4.set_voters(&four).await.is_err(), "an even target set is refused");
+    n4.promote_voter("n4").await.unwrap();
+    assert_eq!(c.node(&leader).cluster_status().voters.len(), 4);
+    n4.demote_voter("n4").await.unwrap();
+    assert_eq!(c.node(&leader).cluster_status().voters.len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -301,4 +314,72 @@ async fn minority_cannot_write_but_still_reads() {
     assert!(matches!(w, Ok(Err(_))), "a minority must not accept writes: {w:?}");
     // Local reads still answer (stale but available).
     assert!(c.node(survivor).list_streams().await.unwrap().iter().any(|s| s.name == "kept"));
+}
+
+
+async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f().await {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_new_cluster_then_wiped_nodes_rejoin_with_the_data() {
+    let mut c = Cluster::start(&["n1", "n2", "n3"]).await;
+    let leader = c.leader(&["n1", "n2", "n3"]).await;
+    let stream = c.node(&leader).ensure_stream("kept").await.unwrap();
+    for i in 0..30 {
+        let id = format!("s{i}");
+        c.node(&leader).stage_and_publish_split(&split(stream.id, &id)).await.unwrap();
+    }
+    c.node(&leader).sync_cluster(Duration::from_secs(5), 30.0).await.unwrap();
+    for id in ["n1", "n2", "n3"] {
+        c.stop(id).await;
+    }
+    // Quorum lost; n1 survives: recover it, wipe the others.
+    rsearch_metastore::offline::force_new_cluster(&c.dir.path().join("n1")).unwrap();
+    std::fs::remove_dir_all(c.dir.path().join("n2")).unwrap();
+    std::fs::remove_dir_all(c.dir.path().join("n3")).unwrap();
+    let n1 = c.add("n1", vec![], vec![]).await;
+    n1.wait_ready(Duration::from_secs(20)).await.unwrap();
+    assert!(n1.safe_mode().await.unwrap());
+    // The wiped nodes rejoin through n1 and must receive the recovered
+    // rows (a snapshot), not an empty replay of the new log.
+    for id in ["n2", "n3"] {
+        let ms = c.add(id, vec!["n1".into(), "n2".into(), "n3".into()], vec![addr("n1")]).await;
+        ms.wait_ready(Duration::from_secs(20)).await.unwrap();
+        let ms2 = ms.clone();
+        wait_until("recovered splits on a rejoined node", async move || {
+            ms2.splits_for_query(stream.id, None, None, 100).await.map(|v| v.len()).unwrap_or(0) == 30
+        })
+        .await;
+    }
+    let voters: Vec<String> = ["n1", "n2", "n3"].iter().map(|s| s.to_string()).collect();
+    n1.set_voters(&voters).await.unwrap();
+    assert_eq!(n1.cluster_status().voters, voters);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wiped_voter_cannot_rejoin_as_a_voter() {
+    let mut c = Cluster::start(&["n1", "n2", "n3"]).await;
+    let leader = c.leader(&["n1", "n2", "n3"]).await;
+    let victim = ["n1", "n2", "n3"].into_iter().find(|n| *n != leader).unwrap().to_string();
+    let stream = c.node(&leader).ensure_stream("data").await.unwrap();
+    c.stop(&victim).await;
+    std::fs::remove_dir_all(c.dir.path().join(&victim)).unwrap();
+    // Same config: initial_voters must not form a second cluster, and the
+    // leader must refuse it while its id is still a voter.
+    let seeds: Vec<String> = ["n1", "n2", "n3"].iter().map(|n| addr(n)).collect();
+    let wiped = c
+        .add(&victim, vec!["n1".into(), "n2".into(), "n3".into()], seeds)
+        .await;
+    assert!(wiped.wait_ready(Duration::from_secs(3)).await.is_err(), "refused while still a voter");
+    assert!(wiped.cluster_status().cluster_uuid.is_empty(), "never adopted or formed a cluster");
+    // Remove it; it then joins as a learner and catches up.
+    c.node(&leader).remove_member(&victim).await.unwrap();
+    wiped.wait_ready(Duration::from_secs(30)).await.unwrap();
+    assert_eq!(wiped.get_stream("data").await.unwrap().id, stream.id);
+    assert!(c.node(&leader).cluster_status().learners.contains(&victim));
 }

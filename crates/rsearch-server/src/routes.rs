@@ -152,6 +152,7 @@ pub fn router(state: AppState) -> Router {
                 .post(crate::admin_api::set_safe_mode)
                 .delete(crate::admin_api::set_safe_mode),
         )
+        .route("/_rsearch/cluster/voters", axum::routing::put(crate::admin_api::put_voters))
         .route(
             "/_rsearch/cluster/voters/{id}",
             post(crate::admin_api::promote_voter).delete(crate::admin_api::demote_voter),

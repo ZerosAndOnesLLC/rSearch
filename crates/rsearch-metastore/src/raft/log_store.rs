@@ -234,3 +234,18 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         .await
     }
 }
+
+/// Every log entry with index above `after`, in order, read straight from a
+/// stopped node's `raft.redb` (offline recovery).
+pub(crate) fn read_entries_after(path: &Path, after: Option<u64>) -> io::Result<Vec<Entry>> {
+    let db = Database::open(path).map_err(io_err)?;
+    let txn = db.begin_read().map_err(io_err)?;
+    let table = txn.open_table(LOG).map_err(io_err)?;
+    let start = after.map_or(0, |a| a + 1);
+    let mut out = Vec::new();
+    for item in table.range(start..).map_err(io_err)? {
+        let (_, v) = item.map_err(io_err)?;
+        out.push(serde_json::from_slice(v.value()).map_err(io_err)?);
+    }
+    Ok(out)
+}

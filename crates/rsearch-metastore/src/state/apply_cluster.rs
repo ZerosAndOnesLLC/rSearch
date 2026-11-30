@@ -589,7 +589,33 @@ pub(crate) fn delete_scrolls<T: TxnMut>(txn: &T, ids: Option<&[String]>) -> Stor
     Ok(Reply::Count(n))
 }
 
+/// Forget remembered request replies older than the dedup window.
+fn purge_requests<T: TxnMut>(txn: &T, now: i64, limit: u64) -> StoreResult<u64> {
+    let hi = KeyBuf::new()
+        .i64(now.saturating_sub(super::apply::REQUEST_DEDUP_MS))
+        .into_vec();
+    let mut ids = Vec::new();
+    txn.scan(
+        REQUESTS_BY_TIME,
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Excluded(hi.as_slice()),
+        &mut |k, _| {
+            ids.push(k.to_vec());
+            Ok((ids.len() as u64) < limit)
+        },
+    )?;
+    for k in &ids {
+        let mut r = KeyReader::new(k);
+        r.i64()?;
+        let id = r.str()?;
+        txn.del(REQUESTS, &k_str(&id))?;
+        txn.del(REQUESTS_BY_TIME, k)?;
+    }
+    Ok(ids.len() as u64)
+}
+
 pub(crate) fn purge_expired<T: TxnMut>(txn: &T, now: i64, limit: u64) -> StoreResult<Reply> {
+    purge_requests(txn, now, limit)?;
     let mut n = purge_sessions(txn, now, limit)?;
     // Scroll contexts expire at `expires_ms <= now`.
     let hi = KeyBuf::new().i64(now.saturating_add(1)).into_vec();
