@@ -195,7 +195,16 @@ async fn three_voters_replicate_forward_and_admit_a_learner() {
     for id in ["n1", "n2", "n3"] {
         c.node(id).heartbeat(id, &["control".into()], Some(&addr(id))).await.unwrap();
     }
-    let live = c.node(follower).live_nodes(30.0).await.unwrap();
+    // Followers learn liveness from a cached map the leader's heartbeats
+    // feed, so it converges rather than updating in lockstep.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let live = loop {
+        let live = c.node(follower).live_nodes(30.0).await.unwrap();
+        if live.len() == 3 || tokio::time::Instant::now() >= deadline {
+            break live;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(live.len(), 3, "{live:?}");
     // Refresh parity: after a write, every live replica has applied it.
     c.node(&leader).ensure_stream("fresh").await.unwrap();
