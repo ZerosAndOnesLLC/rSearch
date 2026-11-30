@@ -238,7 +238,7 @@ async fn refresh(
 /// Expand an index expression (name, comma list, globs, `_all`/`*`/empty
 /// for everything) against the live streams. A named index that does not
 /// exist is the error (OpenSearch's 404); a glob matching nothing is fine.
-fn resolve_targets<'a>(
+pub(crate) fn resolve_targets<'a>(
     streams: &'a [StreamRecord],
     expression: &str,
 ) -> Result<Vec<&'a StreamRecord>, String> {

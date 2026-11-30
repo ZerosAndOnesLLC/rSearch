@@ -623,7 +623,13 @@ impl SearchService {
         let aggs_json = request
             .aggs
             .as_ref()
-            .map(|aggs| rewrite_agg_fields(&schema, aggs));
+            .map(|aggs| rewrite_agg_fields(&schema, &crate::filter_agg::placeholder_filters(aggs)));
+        // `filter` aggregations compile their DSL per split (see filter_agg).
+        let filter_aggs: Option<Arc<Value>> = request
+            .aggs
+            .as_ref()
+            .filter(|aggs| crate::filter_agg::has_filters(aggs))
+            .map(|aggs| Arc::new(aggs.clone()));
         let aggregations: Option<Aggregations> = match &aggs_json {
             Some(json) => Some(
                 serde_json::from_value(json.clone())
@@ -699,6 +705,7 @@ impl SearchService {
                 let this = &*self;
                 let query = query.clone();
                 let aggregations = aggregations.clone();
+                let filter_aggs = filter_aggs.clone();
                 let counted = counted.clone();
                 let split_id = split.split_id.clone();
                 let storage_key = split.storage_key.clone();
@@ -756,6 +763,7 @@ impl SearchService {
                             &reader,
                             &query,
                             aggregations,
+                            filter_aggs.as_deref(),
                             fetch_limit,
                             &plan,
                             outside_cursor,
@@ -1129,7 +1137,8 @@ fn top_sort_key_collector(
 fn search_one_split(
     reader: &SplitReader,
     query_json: &Value,
-    aggregations: Option<Aggregations>,
+    mut aggregations: Option<Aggregations>,
+    filter_aggs: Option<&Value>,
     fetch_limit: usize,
     plan: &SortPlan,
     page_outside_cursor: bool,
@@ -1143,9 +1152,13 @@ fn search_one_split(
     // Translate against the split's own schema: field ordinals follow the
     // mapping the split was built with, which can differ from the stream's
     // current mapping (PUT /{index} after the split was written).
-    let mut query = translate_query(index, reader.mapped_schema(), query_json, &|| {
-        Ok(reader.dynamic_string_paths()?.to_vec())
-    })?;
+    let dynamic_paths = || Ok(reader.dynamic_string_paths()?.to_vec());
+    let mut query = translate_query(index, reader.mapped_schema(), query_json, &dynamic_paths)?;
+    if let (Some(aggs), Some(request)) = (aggregations.as_mut(), filter_aggs) {
+        crate::filter_agg::attach_filters(aggs, request, &mut |filter| {
+            translate_query(index, reader.mapped_schema(), filter, &dynamic_paths)
+        })?;
+    }
     // Tombstoned versions are excluded inside the query so every collector
     // (top-k, Count, aggregations) agrees; the doc_count shortcut below
     // subtracts them instead of scanning.

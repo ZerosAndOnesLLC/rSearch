@@ -17,6 +17,9 @@ rsearch-index.workspace = true
 rsearch-metastore.workspace = true
 rsearch-storage.workspace = true
 tantivy = "0.27"
+# Registers the DSL-compiled builder behind `filter` aggregations with
+# tantivy's typetag-serialized QueryBuilder (same version tantivy uses).
+typetag = "0.2.23"
 futures.workspace = true
 lru.workspace = true
 tokio.workspace = true

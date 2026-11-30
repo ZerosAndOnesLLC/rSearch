@@ -441,7 +441,29 @@ async fn clear_scrolls(
 }
 
 /// POST /_msearch — NDJSON header/body pairs (Grafana's transport).
+/// POST|GET /_msearch.
 pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
+    run_msearch(state, None, body).await
+}
+
+/// POST|GET /{index}/_msearch: header lines without an `index` search the
+/// path index.
+pub async fn msearch_index(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    body: String,
+) -> Response {
+    run_msearch(state, Some(index), body).await
+}
+
+async fn run_msearch(state: AppState, default_index: Option<String>, body: String) -> Response {
+    if body.trim().is_empty() {
+        return es_error(
+            StatusCode::BAD_REQUEST,
+            "parse_exception",
+            "request body or source parameter is required",
+        );
+    }
     if state.search.is_none() {
         return es_error(
             StatusCode::BAD_REQUEST,
@@ -497,6 +519,7 @@ pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
     let futures = pairs.into_iter().map(|(header, search_body)| {
         let state = &state;
         let service = &service;
+        let default_index = &default_index;
         async move {
             let index_pattern = header
                 .get("index")
@@ -509,6 +532,7 @@ pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 })
+                .or_else(|| default_index.clone())
                 .unwrap_or_default();
             let result = match resolve_stream(state, &index_pattern).await {
                 Ok(stream) => match SearchRequest::parse(&stream, &search_body) {
@@ -572,20 +596,38 @@ async fn resolve_stream(state: &AppState, pattern: &str) -> Result<String, Strin
     }
 }
 
-/// GET /{index}/_mapping — Grafana fetches this to discover fields.
+/// GET /{index}/_mapping — Grafana fetches this to discover fields. The
+/// index may be a name, comma list, glob or `_all`, as on OpenSearch.
 pub async fn get_mapping(State(state): State<AppState>, Path(index): Path<String>) -> Response {
-    match state.metastore.get_stream(&index).await {
-        Ok(stream) => {
-            let mappings = mappings_json(&state, &stream).await;
-            Json(json!({ index: {"mappings": mappings} })).into_response()
+    mappings_for(&state, &index).await
+}
+
+/// GET /_mapping — every index's mapping.
+pub async fn get_all_mappings(State(state): State<AppState>) -> Response {
+    mappings_for(&state, "_all").await
+}
+
+async fn mappings_for(state: &AppState, expression: &str) -> Response {
+    let streams = match state.metastore.list_streams().await {
+        Ok(streams) => streams,
+        Err(e) => {
+            return es_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                &e.to_string(),
+            );
         }
-        Err(MetastoreError::StreamNotFound(_)) => index_not_found(&index),
-        Err(e) => es_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            &e.to_string(),
-        ),
+    };
+    let targets = match crate::refresh_api::resolve_targets(&streams, expression) {
+        Ok(targets) => targets,
+        Err(missing) => return index_not_found(&missing),
+    };
+    let mut out = serde_json::Map::new();
+    for stream in targets {
+        let mappings = mappings_json(state, stream).await;
+        out.insert(stream.name.clone(), json!({ "mappings": mappings }));
     }
+    Json(Value::Object(out)).into_response()
 }
 
 /// GET/POST /{index}/_count — the ES `count` helper. The body may carry a
@@ -1130,6 +1172,25 @@ pub async fn head_index(State(state): State<AppState>, Path(index): Path<String>
         Err(MetastoreError::StreamNotFound(_)) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+/// PUT /metrics: `/metrics` is routed for the Prometheus scrape, so the
+/// index of that name needs its own entry points.
+pub async fn put_metrics_index(state: State<AppState>, body: String) -> Response {
+    put_index(state, Path("metrics".to_string()), body).await
+}
+
+/// HEAD /metrics (see [`put_metrics_index`]).
+pub async fn head_metrics_index(state: State<AppState>) -> Response {
+    head_index(state, Path("metrics".to_string())).await
+}
+
+/// DELETE /metrics (see [`put_metrics_index`]).
+pub async fn delete_metrics_index(
+    state: State<AppState>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
+) -> Response {
+    delete_index(state, Path("metrics".to_string()), identity).await
 }
 
 pub(crate) fn index_not_found(index: &str) -> Response {

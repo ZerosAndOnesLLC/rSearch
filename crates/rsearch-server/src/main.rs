@@ -201,7 +201,10 @@ async fn main() -> anyhow::Result<()> {
         backup_keep: config.metastore.backup_keep,
     };
     let swap = meta_rpc::SwapRouter::new(meta_rpc::starting_router(meta_rpc::router(meta_state.clone())));
-    let server = spawn_http(&config, swap.app()).await?;
+    let app = swap
+        .app()
+        .layer(axum::middleware::map_response(routes::method_not_allowed_body));
+    let server = spawn_http(&config, app).await?;
 
     let data_dir = PathBuf::from(&config.node.data_dir);
     let metastore = Metastore::open(

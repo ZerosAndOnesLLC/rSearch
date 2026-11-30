@@ -206,8 +206,8 @@ fn classify(method: &str, path: &str) -> Action {
         // so like /_msearch it needs global search access.
         (_, ["loki", "api", "v1", ..]) => Action::Search(None),
         // Ingest
-        ("POST", ["_bulk"]) => Action::Ingest(None),
-        ("POST", [index, "_bulk"]) => Action::Ingest(Some(index.to_string())),
+        ("POST" | "PUT", ["_bulk"]) => Action::Ingest(None),
+        ("POST" | "PUT", [index, "_bulk"]) => Action::Ingest(Some(index.to_string())),
         // Document APIs (#34): writes are stream-scoped ingest, reads are
         // stream-scoped search — so an application key never needs admin.
         ("PUT" | "POST" | "DELETE", [index, "_doc", ..])
@@ -228,7 +228,10 @@ fn classify(method: &str, path: &str) -> Action {
         // list expands to against the identity's scope.
         (_, ["_refresh"]) => Action::Ingest(None),
         (_, [index, "_refresh"]) => Action::Ingest(Some(index.to_string())),
-        ("POST", ["_msearch"]) => Action::Search(None),
+        // Header lines may name any index, so a path index does not
+        // narrow /{index}/_msearch: both need global search access.
+        ("POST" | "GET", ["_msearch"]) | ("POST" | "GET", [_, "_msearch"]) => Action::Search(None),
+        ("GET", ["_mapping"]) => Action::Search(None),
         // Scroll continuation/clear (#72): the stream is in the stored
         // context, not the path — the handler checks it against the
         // identity's scope.
