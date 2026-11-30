@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsearch_common::config::{ControlConfig, RsearchConfig};
 use rsearch_index::{IndexMapping, MappedSchema, SplitBuilder, SplitCache, SplitReader};
-use rsearch_metastore::{Metastore, NodeRecord, SplitRecord, UnderReplicatedKey};
+use rsearch_metastore::{LeadershipGuard, Metastore, NodeRecord, SplitRecord, UnderReplicatedKey};
 use rsearch_storage::Storage;
 use tracing::{error, info, warn};
 
@@ -65,6 +65,10 @@ pub struct ControlPlane {
     /// only — fairness only needs to hold across one leader's consecutive
     /// ticks; a new leader restarts the rotation from the lowest id.
     merge_cursor: std::sync::atomic::AtomicI64,
+    /// The leadership this controller acts under (None while follower).
+    /// Every control-plane write carries it, so a deposed leader's work
+    /// can never commit.
+    guard: std::sync::Mutex<Option<LeadershipGuard>>,
 }
 
 #[derive(Default)]
@@ -133,42 +137,57 @@ impl ControlPlane {
             compaction: std::sync::Mutex::new(CompactionState::default()),
             schema_upgrade_failed: std::sync::Mutex::new(HashMap::new()),
             merge_cursor: std::sync::atomic::AtomicI64::new(0),
+            guard: std::sync::Mutex::new(None),
         })
     }
 
-    /// Run forever: contend for leadership, run jobs while leader.
+    /// Run forever: act as control leader while this node leads the
+    /// metastore's Raft group.
     pub async fn run(self) {
         loop {
-            let mut leader_conn = match self.metastore.try_acquire_leadership().await {
-                Ok(Some(conn)) => conn,
+            let guard = match self.metastore.try_acquire_leadership().await {
+                Ok(Some(guard)) => guard,
                 Ok(None) => {
                     tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
                     continue;
                 }
                 Err(e) => {
-                    warn!(error = %e, "leadership attempt failed");
+                    warn!(error = %e, "leadership check failed");
                     tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
                     continue;
                 }
             };
-            info!(node = %self.node_id, "acquired control leadership");
+            info!(node = %self.node_id, term = guard.term, "acquired control leadership");
+            *self.guard.lock().unwrap() = Some(guard);
             self.metrics.leader.store(true, std::sync::atomic::Ordering::Relaxed);
             let leader_since = std::time::Instant::now();
             loop {
                 self.tick(leader_since).await;
                 tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
-                if !Metastore::leadership_alive(&mut leader_conn).await {
-                    warn!("leadership connection lost; abdicating");
-                    // Dead connection: the lock is already freed server-side,
-                    // just drop it.
+                if !self.metastore.leadership_alive(&guard).await {
+                    warn!(term = guard.term, "metastore leadership lost; abdicating");
                     break;
                 }
             }
+            *self.guard.lock().unwrap() = None;
             self.metrics.leader.store(false, std::sync::atomic::Ordering::Relaxed);
-            // Explicitly release the advisory lock so a healthy connection
-            // doesn't keep leadership pinned in the pool (M7).
-            Metastore::release_leadership(leader_conn).await;
         }
+    }
+
+    /// The leadership the current tick runs under.
+    fn guard(&self) -> anyhow::Result<LeadershipGuard> {
+        (*self.guard.lock().unwrap()).ok_or_else(|| anyhow::anyhow!("not the control leader"))
+    }
+
+    /// Re-confirm leadership with a quorum before a destructive side
+    /// effect outside the metastore (deleting objects): a deposed leader
+    /// that has not noticed yet must not delete what the new one tracks.
+    async fn confirm_leader(&self) -> anyhow::Result<LeadershipGuard> {
+        let guard = self.guard()?;
+        if !self.metastore.leadership_alive(&guard).await {
+            anyhow::bail!("control leadership lost (term {})", guard.term);
+        }
+        Ok(guard)
     }
 
     async fn tick(&self, leader_since: std::time::Instant) {
@@ -219,7 +238,7 @@ impl ControlPlane {
         if let Err(e) = self.metastore.purge_expired_scrolls().await {
             error!(error = %e, "scroll expiry sweep failed");
         }
-        if let Err(e) = self.metastore.expire_dead_nodes(3600.0).await {
+        if let Err(e) = async { self.metastore.expire_dead_nodes(&self.guard()?, 3600.0).await.map_err(anyhow::Error::from) }.await {
             error!(error = %e, "node expiry failed");
         }
         if settled && let Err(e) = self.repair_job().await {
@@ -581,6 +600,7 @@ impl ControlPlane {
             // an undrained node can't later serve cluster-deleted
             // objects from leftovers. Fall back to just the row if
             // the node is unreachable.
+            self.confirm_leader().await?;
             let deleted = match node.address.as_deref() {
                 Some(addr) => ctl.client.delete(addr, key).await.is_ok(),
                 None => false,
@@ -746,7 +766,7 @@ impl ControlPlane {
         let old_ids: Vec<String> = sources.iter().map(|s| s.split_id.clone()).collect();
         if builder.doc_count() == 0 {
             // Everything was tombstoned: no replacement split to publish.
-            self.metastore.mark_splits_for_delete(&old_ids).await?;
+            self.metastore.mark_splits_for_delete(&self.guard()?, &old_ids).await?;
             self.metrics
                 .compacted_docs
                 .fetch_add(skipped_total, std::sync::atomic::Ordering::Relaxed);
@@ -779,7 +799,7 @@ impl ControlPlane {
             })
             .await?;
         self.metastore
-            .swap_splits(&old_ids, &packaged.meta.split_id)
+            .swap_splits(&self.guard()?, &old_ids, &packaged.meta.split_id)
             .await?;
         if skipped_total > 0 {
             self.metrics
@@ -895,7 +915,7 @@ impl ControlPlane {
             .await??;
             if hidden == 0 {
                 self.metastore
-                    .mark_tombstones_applied(&split.split_id, applied_through)
+                    .mark_tombstones_applied(&self.guard()?, &split.split_id, applied_through)
                     .await?;
                 return Ok(());
             }
@@ -995,7 +1015,7 @@ impl ControlPlane {
         const BATCH: i64 = 10_000;
         let purged = self
             .metastore
-            .purge_tombstones(self.config.tombstone_purge_grace_secs, BATCH)
+            .purge_tombstones(&self.guard()?, self.config.tombstone_purge_grace_secs, BATCH)
             .await?;
         if purged > 0 {
             self.metrics
@@ -1018,7 +1038,7 @@ impl ControlPlane {
             return Ok(());
         }
         let ids: Vec<String> = stale.iter().map(|s| s.split_id.clone()).collect();
-        let marked = self.metastore.mark_splits_for_delete(&ids).await?;
+        let marked = self.metastore.mark_splits_for_delete(&self.guard()?, &ids).await?;
         info!(marked, "swept orphaned staged splits for deletion");
         Ok(())
     }
@@ -1037,7 +1057,7 @@ impl ControlPlane {
                 break;
             }
             let finished = (expired.len() as i64) < BATCH;
-            let marked = self.metastore.mark_splits_for_delete(&expired).await?;
+            let marked = self.metastore.mark_splits_for_delete(&self.guard()?, &expired).await?;
             info!(marked, "retention: expired splits marked for delete");
             if finished {
                 break;
@@ -1074,6 +1094,7 @@ impl ControlPlane {
             .stray_object_keys(self.config.staged_orphan_secs, 50)
             .await?;
         for key in strays {
+            self.confirm_leader().await?;
             match self.storage.delete(&key).await {
                 Ok(()) => {
                     self.metrics
@@ -1159,9 +1180,12 @@ impl ControlPlane {
             .gc_candidates(self.config.gc_grace_secs, 50)
             .await?;
         for split in candidates {
+            let guard = self.confirm_leader().await?;
             match self.storage.delete(&split.storage_key).await {
                 Ok(()) => {
-                    self.metastore.delete_split_row(&split.split_id).await?;
+                    self.metastore
+                        .delete_split_rows(&guard, std::slice::from_ref(&split.split_id))
+                        .await?;
                     info!(split_id = %split.split_id, "gc: split deleted");
                 }
                 Err(e) => warn!(split_id = %split.split_id, error = %e, "gc: delete failed"),

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::state::rows::{AlertRow, ApiKeyRow, RoutingRuleRow, ScrollRow, SplitRow, StreamRow, UserRow};
+
 /// Lifecycle state of a split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,7 +15,7 @@ pub enum SplitState {
 }
 
 impl SplitState {
-    /// The snake_case string stored in the `state` column.
+    /// The snake_case name.
     pub fn as_str(&self) -> &'static str {
         match self {
             SplitState::Staged => "staged",
@@ -66,8 +68,8 @@ impl StreamMode {
     }
 }
 
-/// A stream (index) row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// A stream (index).
+#[derive(Debug, Clone)]
 pub struct StreamRecord {
     /// Primary key; splits reference it via `stream_id`.
     pub id: i64,
@@ -93,8 +95,20 @@ impl StreamRecord {
     }
 }
 
-/// A split (immutable index file) row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+impl From<StreamRow> for StreamRecord {
+    fn from(r: StreamRow) -> Self {
+        Self {
+            id: r.id as i64,
+            name: r.name,
+            mapping: r.mapping,
+            retention_hours: r.retention_hours,
+            mode: r.mode,
+        }
+    }
+}
+
+/// A split (immutable index file).
+#[derive(Debug, Clone)]
 pub struct SplitRecord {
     /// Primary key.
     pub id: i64,
@@ -119,17 +133,45 @@ pub struct SplitRecord {
     pub footer_len: i64,
     /// Id of the node that built the split, when known.
     pub created_by: Option<String>,
-    /// Lowest `_seq` in the split; None for legacy splits without ids.
+    /// Lowest `_seq` in the split; None for splits without ids.
     pub seq_min: Option<i64>,
-    /// Highest `_seq` in the split; None for legacy splits without ids.
+    /// Highest `_seq` in the split; None for splits without ids.
     pub seq_max: Option<i64>,
     /// Highest tombstone `seq` applied when the split was built (0 for
     /// ingest-built splits: nothing applied yet).
     pub tombstone_seq_applied: i64,
     /// Split layout version it was built under (see
-    /// `rsearch_index::CURRENT_SCHEMA_VERSION`); 0 for rows registered
-    /// before the column existed.
+    /// `rsearch_index::CURRENT_SCHEMA_VERSION`).
     pub schema_version: i32,
+}
+
+impl SplitRecord {
+    /// Parsed [`SplitState`]; unknown strings fall back to `Staged`.
+    pub fn state(&self) -> SplitState {
+        self.state.parse().unwrap_or(SplitState::Staged)
+    }
+}
+
+impl From<SplitRow> for SplitRecord {
+    fn from(r: SplitRow) -> Self {
+        Self {
+            id: r.id as i64,
+            split_id: r.split_id,
+            stream_id: r.stream_id as i64,
+            state: r.state.as_str().to_string(),
+            storage_key: r.storage_key,
+            doc_count: r.doc_count,
+            size_bytes: r.size_bytes,
+            time_start_millis: r.time_start_millis,
+            time_end_millis: r.time_end_millis,
+            footer_len: r.footer_len,
+            created_by: r.created_by,
+            seq_min: r.seq_min,
+            seq_max: r.seq_max,
+            tombstone_seq_applied: r.tombstone_seq_applied,
+            schema_version: r.schema_version,
+        }
+    }
 }
 
 /// A split to register (see `Metastore::stage_split`).
@@ -166,15 +208,29 @@ pub struct NewSplit<'a> {
     pub dynamic_fields: Option<serde_json::Value>,
 }
 
-impl SplitRecord {
-    /// Parsed [`SplitState`]; unknown strings fall back to `Staged`.
-    pub fn state(&self) -> SplitState {
-        self.state.parse().unwrap_or(SplitState::Staged)
+impl NewSplit<'_> {
+    pub(crate) fn to_spec(&self) -> crate::state::command::SplitSpec {
+        crate::state::command::SplitSpec {
+            split_id: self.split_id.to_string(),
+            stream_id: self.stream_id,
+            storage_key: self.storage_key.to_string(),
+            doc_count: self.doc_count,
+            size_bytes: self.size_bytes,
+            time_start_millis: self.time_start_millis,
+            time_end_millis: self.time_end_millis,
+            footer_len: self.footer_len,
+            created_by: self.created_by.map(str::to_string),
+            seq_min: self.seq_min,
+            seq_max: self.seq_max,
+            tombstone_seq_applied: self.tombstone_seq_applied,
+            schema_version: self.schema_version,
+            dynamic_fields: self.dynamic_fields.clone(),
+        }
     }
 }
 
 /// Per-stream rollup over published splits (for `_cat/indices`).
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StreamStats {
     /// Stream name.
     pub name: String,
@@ -191,16 +247,16 @@ pub struct StreamStats {
 }
 
 /// A storage object with fewer live copies than the replication factor.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub struct UnderReplicatedKey {
     /// Object key that needs more copies.
     pub storage_key: String,
-    /// Copies on nodes whose heartbeat is within the staleness threshold.
+    /// Copies on nodes that are currently live.
     pub live_holders: i64,
 }
 
 /// A registered cluster node (for `_cat/nodes` and placement).
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub struct NodeRecord {
     /// Unique node id.
     pub id: String,
@@ -208,7 +264,7 @@ pub struct NodeRecord {
     pub roles: Vec<String>,
     /// Advertised peer address; None if the node never announced one.
     pub address: Option<String>,
-    /// Seconds since the node's last heartbeat.
+    /// Seconds since the node was last seen alive (see `liveness`).
     pub heartbeat_age_secs: f64,
     /// Draining nodes keep serving reads but receive no new object copies;
     /// the control leader copies their objects off (12.6).
@@ -216,4 +272,214 @@ pub struct NodeRecord {
     /// Seconds since the drain began; None when not draining. Surfaces
     /// long-lived (possibly forgotten) draining flags (#4).
     pub draining_since_secs: Option<f64>,
+}
+
+/// A console user.
+#[derive(Debug, Clone)]
+pub struct UserRecord {
+    /// Primary key; sessions reference it via `user_id`.
+    pub id: i64,
+    /// Unique login name.
+    pub username: String,
+    /// Hashed password (never the plaintext).
+    pub password_hash: String,
+    /// admin | user
+    pub role: String,
+    /// Streams the user may access; `"*"` grants all streams.
+    pub streams: Vec<String>,
+}
+
+impl From<UserRow> for UserRecord {
+    fn from(r: UserRow) -> Self {
+        Self {
+            id: r.id as i64,
+            username: r.username,
+            password_hash: r.password_hash,
+            role: r.role,
+            streams: r.streams,
+        }
+    }
+}
+
+/// An API key. The key itself is never stored — only its hash — so this
+/// record is safe to serialize in listings.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiKeyRecord {
+    /// Primary key.
+    pub id: i64,
+    /// Unique key name (upsert key).
+    pub name: String,
+    /// Granted actions: subset of ingest, search, admin.
+    pub actions: Vec<String>,
+    /// Streams the key may access; `"*"` grants all streams.
+    pub streams: Vec<String>,
+}
+
+impl From<ApiKeyRow> for ApiKeyRecord {
+    fn from(r: ApiKeyRow) -> Self {
+        Self {
+            id: r.id as i64,
+            name: r.name,
+            actions: r.actions,
+            streams: r.streams,
+        }
+    }
+}
+
+/// An alert definition: periodically run `query` over the trailing
+/// window and fire a webhook when the hit count crosses `threshold`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertRecord {
+    /// Primary key.
+    pub id: i64,
+    /// Unique alert name (upsert key).
+    pub name: String,
+    /// Stream (index) the query runs against.
+    pub stream: String,
+    /// ES query DSL body executed for each run.
+    pub query: serde_json::Value,
+    /// gt | lt — how the hit count is compared to `threshold`.
+    pub condition_op: String,
+    /// Hit-count threshold the comparison uses.
+    pub threshold: i64,
+    /// Trailing time window each run queries, in seconds.
+    pub window_secs: i64,
+    /// Minimum seconds between runs.
+    pub interval_secs: i64,
+    /// URL POSTed to when the condition is met.
+    pub webhook_url: String,
+    /// Disabled alerts are never scheduled.
+    pub enabled: bool,
+    /// Status recorded by the most recent run; None before the first.
+    pub last_status: Option<String>,
+    /// Hit count from the most recent run; None before the first.
+    pub last_count: Option<i64>,
+}
+
+impl From<AlertRow> for AlertRecord {
+    fn from(r: AlertRow) -> Self {
+        Self {
+            id: r.id as i64,
+            name: r.name,
+            stream: r.stream,
+            query: r.query,
+            condition_op: r.condition_op,
+            threshold: r.threshold,
+            window_secs: r.window_secs,
+            interval_secs: r.interval_secs,
+            webhook_url: r.webhook_url,
+            enabled: r.enabled,
+            last_status: r.last_status,
+            last_count: r.last_count,
+        }
+    }
+}
+
+/// A routing rule: if `field` matches per `op`/`value`, the document is
+/// moved (or, with `copy`, also written) to `target_stream`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingRuleRecord {
+    /// Primary key.
+    pub id: i64,
+    /// Unique rule name (upsert key).
+    pub name: String,
+    /// Top-level document field the condition inspects.
+    pub field: String,
+    /// eq | contains | exists
+    pub op: String,
+    /// Comparison value; unused for `exists`.
+    pub value: String,
+    /// Stream matching documents are routed to.
+    pub target_stream: String,
+    /// true = copy (also keep the original destination);
+    /// false = move (replace it).
+    pub copy: bool,
+}
+
+impl From<RoutingRuleRow> for RoutingRuleRecord {
+    fn from(r: RoutingRuleRow) -> Self {
+        Self {
+            id: r.id as i64,
+            name: r.name,
+            field: r.field,
+            op: r.op,
+            value: r.value,
+            target_stream: r.target_stream,
+            copy: r.copy,
+        }
+    }
+}
+
+/// A stored scroll context.
+#[derive(Debug, Clone)]
+pub struct ScrollRecord {
+    /// Opaque scroll id handed to the client.
+    pub id: String,
+    /// Stream the scroll runs against.
+    pub stream: String,
+    /// The `_search` body it was opened with (aggregations removed).
+    pub request: serde_json::Value,
+    /// `sort` values of the last hit served; None until a page had hits.
+    pub cursor: Option<serde_json::Value>,
+    /// `hits.total` of the first page.
+    pub total: serde_json::Value,
+}
+
+impl ScrollRecord {
+    pub(crate) fn from_row(id: &str, r: ScrollRow) -> Self {
+        Self {
+            id: id.to_string(),
+            stream: r.stream,
+            request: r.request,
+            cursor: r.cursor,
+            total: r.total,
+        }
+    }
+}
+
+/// One tombstone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TombstoneRecord {
+    /// Monotonic tombstone ordinal (re-issued when a row is updated), the
+    /// cursor incremental readers page by.
+    pub seq: i64,
+    /// The document id the tombstone hides versions of.
+    pub doc_id: String,
+    /// Versions with `_seq` strictly below this are hidden.
+    pub before_seq: i64,
+}
+
+/// A tombstone to write: (stream id, document id, before_seq).
+#[derive(Debug, Clone)]
+pub struct NewTombstone {
+    /// Owning stream id.
+    pub stream_id: i64,
+    /// Document id.
+    pub doc_id: String,
+    /// Hide versions with `_seq` below this.
+    pub before_seq: i64,
+}
+
+/// Per-stream tombstone rollup for the compaction job.
+#[derive(Debug, Clone)]
+pub struct StreamTombstoneStats {
+    /// Stream id.
+    pub stream_id: i64,
+    /// Tombstone rows for the stream.
+    pub count: i64,
+    /// Age of the oldest row, seconds.
+    pub oldest_age_secs: f64,
+    /// Highest tombstone seq issued for the stream.
+    pub max_seq: i64,
+}
+
+/// One placement row to record (see `Metastore::record_object_locations`).
+#[derive(Debug, Clone)]
+pub struct ObjectLocation {
+    /// Object key.
+    pub storage_key: String,
+    /// Holder node.
+    pub node_id: String,
+    /// Object size in bytes.
+    pub size_bytes: i64,
 }

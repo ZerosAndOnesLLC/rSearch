@@ -12,6 +12,7 @@ mod control;
 mod doc_api;
 mod internal_api;
 mod loki_api;
+mod meta_rpc;
 mod metrics;
 mod placement;
 mod reconcile;
@@ -68,57 +69,85 @@ async fn main() -> anyhow::Result<()> {
         "starting rsearch"
     );
 
-    // An unreachable metastore at startup is retried in-process instead
-    // of exiting: a fatal exit turns any Postgres blip or slow dependency
-    // start into a docker-level crash loop, and after a host reboot the
-    // whole cluster stays down until an operator intervenes (#14). A
-    // genuinely wrong DATABASE_URL surfaces as this same warning
-    // repeating — the error text carries the cause either way.
-    let metastore = {
-        let mut delay = Duration::from_secs(1);
-        loop {
-            match Metastore::connect(&config.metastore).await {
-                Ok(metastore) => break metastore,
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        retry_in_secs = delay.as_secs(),
-                        "connecting to metastore failed; retrying"
-                    );
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(30));
-                }
-            }
+    // Every multi-node cluster authenticates peer traffic (Raft,
+    // metastore forwarding, object transfer) with the cluster token and
+    // needs an address peers can dial: a wildcard advertise address would
+    // make a node dial itself.
+    let advertise = config.advertise_url();
+    if config.cluster.is_multi_node() {
+        if config.cluster.internal_token.is_empty() {
+            anyhow::bail!(
+                "a multi-node cluster requires cluster.internal_token \
+                 (generate one with `openssl rand -hex 32`); for a single node set \
+                 cluster.bootstrap_single_node = true"
+            );
         }
+        let dialable = url::Url::parse(&advertise)
+            .ok()
+            .and_then(|u| {
+                u.host().map(|h| match h {
+                    url::Host::Ipv4(ip) => !ip.is_unspecified(),
+                    url::Host::Ipv6(ip) => !ip.is_unspecified(),
+                    url::Host::Domain(_) => true,
+                })
+            })
+            .unwrap_or(false);
+        if !dialable {
+            anyhow::bail!(
+                "a multi-node cluster requires a peer-dialable node.advertise_addr \
+                 (got '{advertise}'; 0.0.0.0/[::] is not dialable)"
+            );
+        }
+    }
+    let peer_ca = (!config.cluster.peer_ca_file.is_empty()).then_some(config.cluster.peer_ca_file.as_str());
+    let meta_client = rsearch_storage::PeerClient::new(&config.cluster.internal_token, peer_ca)
+        .map_err(|e| anyhow::anyhow!(e))
+        .context("building metastore peer client")?;
+
+    // Serve the metastore's node-to-node endpoints before anything else:
+    // forming a cluster, joining one, and catching up all need peers to
+    // reach this node while the rest of it is still starting.
+    let meta_state = meta_rpc::MetaRpcState {
+        metastore: std::sync::Arc::new(std::sync::OnceLock::new()),
+        token_digest: (!config.cluster.internal_token.is_empty())
+            .then(|| rsearch_common::crypto::token_digest(&config.cluster.internal_token)),
     };
+    let swap = meta_rpc::SwapRouter::new(meta_rpc::starting_router(meta_rpc::router(meta_state.clone())));
+    let server = spawn_http(&config, swap.app()).await?;
+
+    let data_dir = PathBuf::from(&config.node.data_dir);
+    let metastore = Metastore::open(
+        rsearch_metastore::MetastoreOptions {
+            node_id: config.node_id(),
+            advertise_addr: advertise.clone(),
+            meta_dir: data_dir.join("meta"),
+            seed_nodes: config.cluster.seed_nodes.clone(),
+            initial_voters: config.cluster.initial_voters.clone(),
+            bootstrap_single_node: config.cluster.bootstrap_single_node,
+            heartbeat_ms: config.metastore.heartbeat_ms,
+            election_timeout_ms: config.metastore.election_timeout_ms,
+            snapshot_every_logs: config.metastore.snapshot_every_logs,
+            write_timeout: Duration::from_secs(config.metastore.write_timeout_secs),
+            read_index_timeout: Duration::from_secs(config.metastore.read_index_timeout_secs),
+        },
+        std::sync::Arc::new(meta_rpc::HttpPeerTransport::new(meta_client)),
+    )
+    .await
+    .context("opening metastore")?;
+    let _ = meta_state.metastore.set(metastore.clone());
+    // Everything below reads cluster state: wait for this replica to
+    // catch up (retrying in-process — a quorum that is still forming must
+    // not turn into a container crash loop, #14).
+    while let Err(e) = metastore.wait_ready(Duration::from_secs(30)).await {
+        warn!(error = %e, "waiting for the metastore (quorum forming or replica catching up)");
+    }
     let mut reconcile_metrics: Option<std::sync::Arc<reconcile::ReconcileMetrics>> = None;
     let storage: std::sync::Arc<dyn rsearch_storage::Storage> =
         if config.storage.backend == "replicated" {
-            if config.cluster.internal_token.is_empty() {
+            if !config.cluster.is_multi_node() && config.storage.replication_factor > 1 {
                 anyhow::bail!(
-                    "storage.backend = \"replicated\" requires cluster.internal_token \
-                     (generate one with `openssl rand -hex 32`)"
-                );
-            }
-            // A wildcard advertise address makes peers dial themselves:
-            // self-pushes would count toward the quorum and the cluster
-            // would ack writes with a single physical copy. Refuse to
-            // start rather than run with silent zero redundancy.
-            let advertise = config.advertise_url();
-            let dialable = url::Url::parse(&advertise)
-                .ok()
-                .and_then(|u| {
-                    u.host().map(|h| match h {
-                        url::Host::Ipv4(ip) => !ip.is_unspecified(),
-                        url::Host::Ipv6(ip) => !ip.is_unspecified(),
-                        url::Host::Domain(_) => true,
-                    })
-                })
-                .unwrap_or(false);
-            if !dialable {
-                anyhow::bail!(
-                    "storage.backend = \"replicated\" requires a peer-dialable \
-                     node.advertise_addr (got '{advertise}'; 0.0.0.0/[::] is not dialable)"
+                    "storage.backend = \"replicated\" with replication_factor > 1 needs a \
+                     multi-node cluster (cluster.seed_nodes / initial_voters)"
                 );
             }
             let ca = (!config.cluster.peer_ca_file.is_empty())
@@ -159,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
     // Ingest role: open the WAL (replaying unpublished docs) and start the
     // indexer pipeline.
     let pipeline = if roles.contains(&Role::Ingest) {
-        let data_dir = PathBuf::from(&config.node.data_dir);
+
         let (wal, replayed) = Wal::open(
             data_dir.join("wal"),
             config.ingest.wal_segment_mb << 20,
@@ -303,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let mut state = AppState::new(&config, &roles, metastore, pipeline, search);
+    let mut state = AppState::new(&config, &roles, metastore.clone(), pipeline, search);
     state.doc_lookup = lookup;
     state.draining = draining_flag;
     state.control = control_metrics;
@@ -361,26 +390,39 @@ async fn main() -> anyhow::Result<()> {
         }));
     }
     state.auth.spawn_refresher(state.metastore.clone());
-    let app = routes::router(state);
+    swap.install(routes::router(state).merge(meta_rpc::router(meta_state)));
+    info!("node started");
+    server.await.context("http server task")??;
+    metastore.shutdown().await;
+    Ok(())
+}
 
+/// Bind the HTTP(S) listener and serve `app` in the background.
+async fn spawn_http(
+    config: &RsearchConfig,
+    app: axum::Router,
+) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
     if config.http.tls.enabled {
-        let tls_config = rsearch_common::tls::fips_server_config(&config.http.tls.cert_path, &config.http.tls.key_path)?;
+        let tls_config =
+            rsearch_common::tls::fips_server_config(&config.http.tls.cert_path, &config.http.tls.key_path)?;
         let addr: std::net::SocketAddr = config
             .http
             .bind_addr
             .parse()
             .with_context(|| format!("parsing bind address {}", config.http.bind_addr))?;
         info!(fips = true, "listening on https://{addr}");
-        axum_server::bind_rustls(addr, axum_server::tls_rustls::RustlsConfig::from_config(tls_config))
-            .serve(app.into_make_service())
-            .await
-            .context("serving https")?;
+        let server = axum_server::bind_rustls(addr, axum_server::tls_rustls::RustlsConfig::from_config(tls_config));
+        Ok(tokio::spawn(async move {
+            server
+                .serve(app.into_make_service())
+                .await
+                .context("serving https")
+        }))
     } else {
         let listener = tokio::net::TcpListener::bind(&config.http.bind_addr)
             .await
             .with_context(|| format!("binding {}", config.http.bind_addr))?;
         info!("listening on http://{} (TLS disabled — dev only)", config.http.bind_addr);
-        axum::serve(listener, app).await.context("serving http")?;
+        Ok(tokio::spawn(async move { axum::serve(listener, app).await.context("serving http") }))
     }
-    Ok(())
 }

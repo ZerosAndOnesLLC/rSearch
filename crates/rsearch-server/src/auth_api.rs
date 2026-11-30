@@ -67,12 +67,9 @@ pub async fn put_user(
     if password.len() < 12 {
         return err(StatusCode::BAD_REQUEST, "password must be at least 12 characters");
     }
-    let first_user = state.metastore.count_users().await.unwrap_or(0) == 0;
-    let role = if first_user {
-        "admin"
-    } else {
-        body.get("role").and_then(Value::as_str).unwrap_or("user")
-    };
+    // Whether this is the first user (who becomes the bootstrap admin) is
+    // decided atomically by the metastore, not by a racy count here.
+    let role = body.get("role").and_then(Value::as_str).unwrap_or("user");
     if !matches!(role, "admin" | "user") {
         return err(StatusCode::BAD_REQUEST, "role must be 'admin' or 'user'");
     }
@@ -94,15 +91,19 @@ pub async fn put_user(
         Ok(Ok(hash)) => hash,
         _ => return err(StatusCode::INTERNAL_SERVER_ERROR, "hashing failed"),
     };
-    match state.metastore.upsert_user(&name, &hash, role, &streams).await {
-        Ok(user) => {
+    match state
+        .metastore
+        .upsert_user_bootstrapping(&name, &hash, role, &streams)
+        .await
+    {
+        Ok((user, first_user)) => {
             // Arm enforcement immediately — don't wait for the refresher.
             state
                 .auth
                 .enforced
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             state.auth.invalidate();
-            state.audit("user_upserted", &name, role).await;
+            state.audit("user_upserted", &name, &user.role).await;
             Json(json!({"acknowledged": true, "username": user.username,
                         "role": user.role, "streams": user.streams,
                         "bootstrap_admin": first_user}))

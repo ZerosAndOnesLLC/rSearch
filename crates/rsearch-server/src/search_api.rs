@@ -673,71 +673,89 @@ pub async fn put_mapping(
             );
         }
     };
-    let stream = match state.metastore.get_stream(&index).await {
-        Ok(stream) => stream,
-        Err(MetastoreError::StreamNotFound(_)) => return index_not_found(&index),
-        Err(e) => {
-            return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
-        }
-    };
-    let existing = rsearch_index::IndexMapping::from_json(&stream.mapping).unwrap_or_default();
-    // New fields may use a normalizer the index was created with.
-    let incoming = match rsearch_index::IndexMapping::from_mapping_update(&body_json, &existing) {
-        Ok(mapping) => mapping,
-        Err(e) => return mapping_error(&e),
-    };
-    // Merge: keep every existing field's declaration, add the new ones.
-    // Types are compared normalized (`integer` and `long` are one type
-    // here), so re-declaring a field the way it already is is a no-op.
-    let mut merged = stream
-        .mapping
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let incoming_props = body_json
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for (name, def) in &incoming.properties {
-        match existing.properties.get(name) {
-            Some(current) if current.ty != def.ty => {
-                return es_error(
-                    StatusCode::BAD_REQUEST,
-                    "illegal_argument_exception",
-                    &format!(
-                        "mapper [{name}] cannot be changed from type [{}] to [{}]",
-                        current.ty.as_str(),
-                        def.ty.as_str()
-                    ),
-                );
+    const MAPPING_CAS_ATTEMPTS: usize = 8;
+    for attempt in 0..=MAPPING_CAS_ATTEMPTS {
+        let stream = match if attempt == 0 {
+            state.metastore.get_stream(&index).await
+        } else {
+            state.metastore.get_stream_fresh(&index).await
+        } {
+            Ok(stream) => stream,
+            Err(MetastoreError::StreamNotFound(_)) => return index_not_found(&index),
+            Err(e) => {
+                return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
             }
-            Some(_) => {}
-            None => {
-                if incoming_props.contains_key(name) {
-                    // Store the parsed form, so a declared multi-field or
-                    // `ignore_above` added later is honored like one
-                    // declared at creation (issue #85).
-                    merged.insert(name.clone(), def_to_json(def));
+        };
+        let existing = rsearch_index::IndexMapping::from_json(&stream.mapping).unwrap_or_default();
+        // New fields may use a normalizer the index was created with.
+        let incoming = match rsearch_index::IndexMapping::from_mapping_update(&body_json, &existing) {
+            Ok(mapping) => mapping,
+            Err(e) => return mapping_error(&e),
+        };
+        // Merge: keep every existing field's declaration, add the new ones.
+        // Types are compared normalized (`integer` and `long` are one type
+        // here), so re-declaring a field the way it already is is a no-op.
+        let mut merged = stream
+            .mapping
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let incoming_props = body_json
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (name, def) in &incoming.properties {
+            match existing.properties.get(name) {
+                Some(current) if current.ty != def.ty => {
+                    return es_error(
+                        StatusCode::BAD_REQUEST,
+                        "illegal_argument_exception",
+                        &format!(
+                            "mapper [{name}] cannot be changed from type [{}] to [{}]",
+                            current.ty.as_str(),
+                            def.ty.as_str()
+                        ),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    if incoming_props.contains_key(name) {
+                        // Store the parsed form, so a declared multi-field or
+                        // `ignore_above` added later is honored like one
+                        // declared at creation (issue #85).
+                        merged.insert(name.clone(), def_to_json(def));
+                    }
                 }
             }
         }
-    }
-    let mut mapping = stream.mapping.clone();
-    if !mapping.is_object() {
-        mapping = json!({});
-    }
-    mapping["properties"] = Value::Object(merged);
-    if let Err(e) = state.metastore.update_stream_mapping(&index, &mapping).await {
-        return match e {
-            MetastoreError::StreamNotFound(_) => index_not_found(&index),
-            other => es_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                &other.to_string(),
-            ),
-        };
+        let mut mapping = stream.mapping.clone();
+        if !mapping.is_object() {
+            mapping = json!({});
+        }
+        mapping["properties"] = Value::Object(merged);
+        // Compare-and-set: a concurrent mapping update on another node makes
+        // this one re-read and merge again instead of overwriting it.
+        match state
+            .metastore
+            .update_stream_mapping_if(&index, &stream.mapping, &mapping)
+            .await
+        {
+            Ok(true) => break,
+            Ok(false) if attempt < MAPPING_CAS_ATTEMPTS => continue,
+            Ok(false) => {
+                return es_error(
+                    StatusCode::CONFLICT,
+                    "concurrent_modification_exception",
+                    "the mapping kept changing concurrently; retry",
+                );
+            }
+            Err(MetastoreError::StreamNotFound(_)) => return index_not_found(&index),
+            Err(e) => {
+                return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
+            }
+        }
     }
     // This node's search cache sees the new mapping now; other nodes
     // within their 10s stream-cache TTL. Ingest workers re-read the

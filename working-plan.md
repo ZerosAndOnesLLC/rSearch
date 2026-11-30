@@ -403,26 +403,28 @@ Design: `docs/raft-metastore.md`. One PR (`feat/raft-metastore-91`), one commit
 per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
 
 - [x] 15.0 Design doc (`docs/raft-metastore.md`) + this phase + locked-decision update
-- [ ] 15.1 State machine core in `rsearch-metastore`: pin `openraft`/`redb`; redb
+- [x] 15.1 State machine core in `rsearch-metastore`: pin `openraft`/`redb`; redb
       tables, key codecs, versioned values, counters, secondary indexes, stats;
       `Command` enum + `apply` (one write txn, leader-stamped `now`, bounded work,
       term fencing, CAS swap, tombstone re-stamp, first-admin, cascades); local
       read API. Unit tests per command (atomicity, constraints, ordering).
-- [ ] 15.2 openraft storage on redb: log store (raft.redb), state-machine adapter
+- [x] 15.2 openraft storage on redb: log store (raft.redb), state-machine adapter
       (applied id + membership in the apply txn), snapshot build (read-txn export)
       / install (tmp + atomic swap); single-voter `Metastore::open`; writes via
       `client_write`, reads local; `LeadershipGuard`; dedicated Raft runtime.
       Crash/re-apply tests.
-- [ ] 15.3 Port the metastore test suite (`tests/metastore_pg.rs` → Raft, no
+- [x] 15.3 Port the metastore test suite (`tests/metastore_pg.rs` → Raft, no
       backdating through `pool()`; explicit `now` instead).
-- [ ] 15.4 Server/ingest/search integration on single node: new config
+- [x] 15.4 Server/ingest/search integration on single node: new config
       (`cluster.seed_nodes`, `initial_voters`, `bootstrap_single_node`, metastore
       raft/backup settings; drop `database_url`/`max_connections`), persisted
       node id + cluster uuid, startup; callers moved to the new API (batched
       `StageAndPublish`/`RecordLocations`/`DeleteSplits`, guard-fenced control
       loop with `confirm()` before deletes, mapping CAS, `CreateUser{admin_if_first}`,
-      reconcile writes only missing rows, `api_key_by_hash` read-only); signed
-      scroll tokens + revocation set.
+      reconcile writes only missing rows, `api_key_by_hash` read-only); scroll
+      contexts stay replicated (linearizable get/list) for clear-scroll parity;
+      HTTP binds first behind a swappable router so peers reach the metastore
+      RPCs while the node starts; Postgres code, migrations and sqlx removed.
 - [ ] 15.5 Multi-node: openraft network over `/_rsearch/internal/raft/*`, write
       forwarding (`/_rsearch/internal/meta/write`, never for fenced commands),
       join/bootstrap, cluster-uuid header, voter/learner admin endpoints,

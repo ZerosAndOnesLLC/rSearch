@@ -118,6 +118,11 @@ async fn reconcile(
     let mut swept_bytes = 0u64;
     for key in keys {
         let Ok(size) = fs.size(&key).await else { continue };
+        // A local read first: re-recording a row that already exists would
+        // put one replicated write per file per pass through Raft.
+        if matches!(metastore.holds_object(&key, node_id).await, Ok(true)) {
+            continue;
+        }
         match metastore
             .record_object_location_if_known(&key, node_id, size as i64)
             .await

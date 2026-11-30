@@ -89,8 +89,7 @@ strings), so range scans give the ordering SQL used to provide.
 | `holders_per_key` | storage_key | live-holder count + size (for `under_replicated_keys`) |
 | `meta` | key | applied log id, membership, cluster uuid, format version |
 
-`scroll_contexts` is replaced by `scroll_revocations` (id → expires_at), which is written only by
-a clear-scroll call and purged on expiry. See "Scrolls".
+Scroll contexts live in `scrolls` (+ `scrolls_by_expiry`); see "Scrolls".
 
 Cascades and constraints are enforced in apply:
 - deleting a stream removes its splits and tombstones;
@@ -126,12 +125,12 @@ Rules that apply to every command:
 | `DeleteSplits{term, ids}` | `delete_split_row` (per row) | Fenced, batched. |
 | `SetSplitDynamicFields{id, fields}` | same | |
 | `MarkTombstonesApplied{term, split_ids, seq}` | same | Fenced. |
-| `UpsertTombstones{stream, entries, now}` | `upsert_tombstones` | Returns the per-doc result and the prior bounds. An entry stamped below the existing `before_seq` is **re-stamped** at the current max, never dropped (C4). |
+| `UpsertTombstones{items}` | `upsert_tombstones` | Raise-only per (stream, doc), re-sequenced on raise. The bound a new write must exceed is read **linearizably** (`tombstone_bounds`), so a lagging replica can never stamp a version an existing tombstone hides (C4). Apply cannot re-stamp: the version's `_seq` is already in the WAL'd document. |
 | `PurgeTombstones{term, now, max_age, limit}` | same | |
 | `RegisterNode{id, roles, address, now}` | the durable part of `heartbeat` | Only on change. |
 | `TouchNodes{ids, now}` | — | Coarse `last_seen`, at most every 5 min. |
 | `SetNodeDraining{id, draining, now}` | same | |
-| `ExpireDeadNodes{term, cutoff, limit}` | same | Fenced. |
+| `ExpireNodes{ids}` | `expire_dead_nodes` | Fenced. The leader picks the dead ids from its liveness view; one node per command. |
 | `RecordLocations{entries, only_if_known, now}` | `record_object_location(_if_known)` | Batched. |
 | `RemoveLocations{entries}` | `remove_object_location(s)` | Batched. |
 | `CreateUser{.., admin_if_first}` | `upsert_user` + `count_users` race | First-admin decided in apply (C2). |
@@ -174,7 +173,7 @@ Removed:
 | `auth.rs:288` | `session_user` | L, then RI on a miss before negative-caching | Login on A, then a request on B (I4). |
 | `auth.rs:295` | `api_key_by_hash` | L, then RI on a miss | Same. |
 | `auth.rs:337`, `auth_api.rs:30` | `get_user` | L, then RI on a miss | |
-| `bulk_api.rs:498` | `tombstone_bounds` | RI, once per explicit-id batch | C4; apply also re-stamps. |
+| `bulk_api.rs:498` | `tombstone_bounds` | RI, once per explicit-id batch | C4. |
 | `pipeline.rs:404` | `stream_max_seq` | RI at startup and replay | |
 | `executor.rs:614` | `splits_for_query` | L | Freshness comes from refresh-wait. |
 | `executor.rs:426` | `tombstones_since` | L | Same. |
@@ -196,18 +195,16 @@ Removed:
 
 ## Scrolls
 
-Scroll ids become self-contained tokens: `base64url(version | payload | HMAC-SHA256)`.
-- The key is derived from `cluster.internal_token`, or a per-node random key when single-node
-  without a token.
-- The payload holds the stream, the request, the cursor (`search_after` sort values), the total
-  and the expiry.
-- There is no server state and no Raft write per page, and any node can serve the next page.
-- `DELETE _search/scroll` must keep today's OpenSearch-parity responses (`search_api.rs:400-440`),
-  including status codes and `num_freed`. Verify against the reference OpenSearch.
-  - Without server state, a token cannot be revoked before it expires. Add a small replicated
-    revocation set (`RevokeScrolls{ids, expires_at}`) whose entries expire with their tokens.
-    That way a cleared scroll returns `search_context_missing`, exactly as OpenSearch does.
-- Expired or invalid tokens return the same `search_context_missing` 404 as today.
+Scroll contexts stay in the replicated state (`scrolls` table, with an
+expiry index) rather than moving to self-contained tokens: clear-scroll's
+`_all` and `num_freed` responses need server-side contexts, and parity with
+OpenSearch is a hard rule.
+- `get_scroll` and `list_scrolls` are **linearizable** (read-index), so the
+  next page can hit any node and see the cursor the previous page advanced.
+- Each page is one small replicated write (`AdvanceScroll`), which is cheap
+  next to the search it serves.
+- `CreateScroll` is idempotent per id (ids are random), so a retry after an
+  unknown outcome is safe.
 
 ## Leadership and liveness
 

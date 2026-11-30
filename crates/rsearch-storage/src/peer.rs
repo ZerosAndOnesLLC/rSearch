@@ -320,6 +320,70 @@ impl PeerClient {
         .await
     }
 
+    /// POST `body` to an internal URL with an explicit deadline and return
+    /// `(status, response bytes)` (metastore RPCs: heartbeats need short
+    /// deadlines, forwarded writes longer ones).
+    pub async fn post_timeout(
+        &self,
+        url: &str,
+        body: Bytes,
+        timeout: std::time::Duration,
+    ) -> StorageResult<(u16, Bytes)> {
+        let uri: hyper::Uri = url.parse().map_err(|e| StorageError::Backend {
+            key: String::new(),
+            message: format!("building peer uri '{url}': {e}"),
+        })?;
+        let request = self.request("POST", uri, full_body(body))?;
+        Self::bounded("", timeout, self.collect(request)).await
+    }
+
+    /// POST `prefix` followed by the bytes of `file`, streamed, with an
+    /// explicit deadline (metastore snapshot transfer).
+    pub async fn post_prefixed_file(
+        &self,
+        url: &str,
+        prefix: Bytes,
+        file: &Path,
+        timeout: std::time::Duration,
+    ) -> StorageResult<(u16, Bytes)> {
+        use futures::TryStreamExt;
+        let uri: hyper::Uri = url.parse().map_err(|e| StorageError::Backend {
+            key: String::new(),
+            message: format!("building peer uri '{url}': {e}"),
+        })?;
+        let handle = tokio::fs::File::open(file).await.map_err(|e| StorageError::Io {
+            key: String::new(),
+            source: e,
+        })?;
+        let head = futures::stream::once(async move { Ok::<_, std::io::Error>(Frame::data(prefix)) });
+        let rest = tokio_util::io::ReaderStream::new(handle).map_ok(Frame::data);
+        let body = BodyExt::boxed(StreamBody::new(futures::StreamExt::chain(head, rest)));
+        let request = self.request("POST", uri, body)?;
+        Self::bounded("", timeout, self.collect(request)).await
+    }
+
+    async fn collect(&self, request: hyper::Request<Body>) -> StorageResult<(u16, Bytes)> {
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|e| StorageError::Backend {
+                key: String::new(),
+                message: format!("peer request failed: {e}"),
+            })?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| StorageError::Backend {
+                key: String::new(),
+                message: format!("reading peer response: {e}"),
+            })?
+            .to_bytes();
+        Ok((status, bytes))
+    }
+
     /// POST a raw body to an already-built internal URL on a peer and
     /// return `(status, response bytes)` verbatim — unlike [`send`], no
     /// status is treated as an error, so a proxying caller (bulk handoff)

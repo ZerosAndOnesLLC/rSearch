@@ -1,0 +1,431 @@
+//! State-machine tests: each command's effects, atomicity on logical
+//! failure, index/rollup consistency, and snapshot round trips.
+
+use std::collections::HashSet;
+
+use super::apply::apply;
+use super::command::{ApplyError, Command, LocationEntry, Reply, SplitSpec, TombstoneEntry};
+use super::read;
+use super::store::StateStore;
+use crate::types::{SplitState, StreamMode};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    store: StateStore,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+    Fixture { _dir: dir, store }
+}
+
+impl Fixture {
+    fn run(&self, now: i64, cmd: Command) -> Reply {
+        self.store.write(|t| apply(t, now, &cmd)).unwrap()
+    }
+
+    fn stream(&self, name: &str) -> i64 {
+        match self.run(0, Command::EnsureStream { name: name.into(), mode: None }) {
+            Reply::Stream(s) => s.id as i64,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn split(&self, now: i64, stream: i64, id: &str, start: i64, end: i64, publish: bool) {
+        let r = self.run(
+            now,
+            Command::StageSplit {
+                split: spec(stream, id, start, end),
+                publish,
+            },
+        );
+        assert!(matches!(r, Reply::Unit), "{r:?}");
+    }
+}
+
+fn spec(stream: i64, id: &str, start: i64, end: i64) -> SplitSpec {
+    SplitSpec {
+        split_id: id.into(),
+        stream_id: stream,
+        storage_key: format!("streams/s/{id}.split"),
+        doc_count: 10,
+        size_bytes: 100,
+        time_start_millis: start,
+        time_end_millis: end,
+        footer_len: 1,
+        created_by: Some("n1".into()),
+        seq_min: Some(1),
+        seq_max: Some(5),
+        tombstone_seq_applied: 0,
+        schema_version: 1,
+        dynamic_fields: None,
+    }
+}
+
+fn err(r: Reply) -> ApplyError {
+    match r {
+        Reply::Err(e) => e,
+        other => panic!("expected error, got {other:?}"),
+    }
+}
+
+#[test]
+fn streams_ensure_list_mapping_cas() {
+    let f = fixture();
+    let a = f.stream("b-stream");
+    let b = f.stream("a-stream");
+    assert_eq!(f.stream("b-stream"), a, "ensure is idempotent");
+    assert_ne!(a, b);
+    let names: Vec<String> = f
+        .store
+        .read(|t| read::list_streams(t))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["a-stream", "b-stream"]);
+
+    let m1 = serde_json::json!({"properties": {"x": {"type": "keyword"}}});
+    let ok = f.run(
+        1,
+        Command::UpdateStreamMapping {
+            name: "a-stream".into(),
+            expected: Some(serde_json::json!({})),
+            mapping: m1.clone(),
+        },
+    );
+    assert!(matches!(ok, Reply::Bool(true)));
+    let stale = f.run(
+        2,
+        Command::UpdateStreamMapping {
+            name: "a-stream".into(),
+            expected: Some(serde_json::json!({})),
+            mapping: serde_json::json!({"lost": true}),
+        },
+    );
+    assert!(matches!(stale, Reply::Bool(false)), "CAS must reject a stale expectation");
+    let got = f.store.read(|t| read::get_stream(t, "a-stream")).unwrap().unwrap();
+    assert_eq!(got.mapping, m1);
+    let missing = f.run(
+        3,
+        Command::UpdateStreamMapping {
+            name: "nope".into(),
+            expected: None,
+            mapping: serde_json::json!({}),
+        },
+    );
+    assert_eq!(err(missing), ApplyError::StreamNotFound("nope".into()));
+}
+
+#[test]
+fn stream_mode_is_fixed_once_data_exists() {
+    let f = fixture();
+    let s = f.stream("docs");
+    let r = f.run(1, Command::SetStreamMode { name: "docs".into(), mode: StreamMode::Document });
+    assert!(matches!(r, Reply::Unit));
+    f.split(2, s, "s1", 0, 10, true);
+    let r = f.run(3, Command::SetStreamMode { name: "docs".into(), mode: StreamMode::Log });
+    assert_eq!(err(r), ApplyError::StreamModeFixed("docs".into()));
+}
+
+#[test]
+fn split_lifecycle_and_query_pruning() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1, s, "a", 0, 100, true);
+    f.split(1, s, "b", 50, 200, true);
+    f.split(1, s, "c", 300, 400, true);
+    f.split(1, s, "staged", 0, 1000, false);
+    let ids = |start, end, limit| -> Vec<String> {
+        f.store
+            .read(|t| read::splits_for_query(t, s, start, end, limit))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.split_id)
+            .collect()
+    };
+    assert_eq!(ids(Some(90), Some(120), 10), ["a", "b"]);
+    assert_eq!(ids(Some(250), None, 10), ["c"]);
+    assert_eq!(ids(None, None, 2), ["a", "b"], "limit applies in time_start order");
+    assert_eq!(ids(Some(401), None, 10), Vec::<String>::new());
+
+    let r = f.run(2, Command::PublishSplit { split_id: "a".into() });
+    assert_eq!(err(r), ApplyError::SplitStateConflict("a".into()));
+    let r = f.run(2, Command::PublishSplit { split_id: "staged".into() });
+    assert!(matches!(r, Reply::Unit));
+    let mut other = spec(s, "a", 0, 1);
+    other.storage_key = "elsewhere".into();
+    let r = f.run(3, Command::StageSplit { split: other, publish: false });
+    assert!(matches!(err(r), ApplyError::Conflict(_)), "split_id is unique");
+    let r = f.run(3, Command::StageSplit { split: spec(s, "a", 0, 100), publish: true });
+    assert!(matches!(r, Reply::Unit), "a retried identical registration is a no-op");
+
+    let stats = f.store.read(|t| read::stream_stats_rows(t)).unwrap();
+    assert_eq!(stats[0].1, 4, "published split count");
+    assert_eq!(stats[0].2, 40, "published docs");
+}
+
+#[test]
+fn swap_is_compare_and_set_and_atomic() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1, s, "src1", 0, 10, true);
+    f.split(1, s, "src2", 10, 20, true);
+    f.split(1, s, "merged", 0, 20, false);
+    // A source retired meanwhile (retention, another merge): reject.
+    f.run(2, Command::MarkSplitsForDelete { split_ids: vec!["src2".into()] });
+    let r = f.run(
+        3,
+        Command::SwapSplits {
+            old_split_ids: vec!["src1".into(), "src2".into()],
+            new_split_id: "merged".into(),
+        },
+    );
+    assert!(matches!(err(r), ApplyError::SplitStateConflict(_)));
+    let state_of = |id: &str| {
+        f.store
+            .read(|t| super::index::split_by_split_id(t, id))
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(state_of("merged"), SplitState::Staged, "rejected swap changes nothing");
+    assert_eq!(state_of("src1"), SplitState::Published);
+
+    f.split(4, s, "merged2", 0, 10, false);
+    let r = f.run(
+        5,
+        Command::SwapSplits {
+            old_split_ids: vec!["src1".into()],
+            new_split_id: "merged2".into(),
+        },
+    );
+    assert!(matches!(r, Reply::Unit));
+    assert_eq!(state_of("merged2"), SplitState::Published);
+    assert_eq!(state_of("src1"), SplitState::MarkedForDelete);
+}
+
+#[test]
+fn gc_and_stale_staged_respect_time() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1_000, s, "orphan", 0, 1, false);
+    f.split(1_000, s, "old", 0, 1, true);
+    f.run(2_000, Command::MarkSplitsForDelete { split_ids: vec!["old".into()] });
+    let stale = |now, age| f.store.read(|t| read::stale_staged_splits(t, now, age, 10)).unwrap().len();
+    assert_eq!(stale(1_500, 600), 0);
+    assert_eq!(stale(1_601, 600), 1);
+    let gc = |now, grace| f.store.read(|t| read::gc_candidates(t, now, grace, 10)).unwrap().len();
+    assert_eq!(gc(2_500, 600), 0);
+    assert_eq!(gc(2_601, 600), 1);
+    let r = f.run(3_000, Command::DeleteSplits { split_ids: vec!["old".into(), "ghost".into()] });
+    assert!(matches!(r, Reply::Count(1)));
+    assert_eq!(gc(10_000, 0), 0);
+}
+
+#[test]
+fn retire_frees_the_name_and_purge_drops_the_row() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1, s, "a", 0, 10, true);
+    f.run(1, Command::UpsertTombstones {
+        items: vec![TombstoneEntry { stream_id: s, doc_id: "d".into(), before_seq: 5 }],
+    });
+    let r = f.run(2, Command::RetireStream { name: "logs".into() });
+    assert!(matches!(r, Reply::Id(id) if id == s));
+    assert!(f.store.read(|t| read::get_stream(t, "logs")).unwrap().is_none());
+    let retired = f.store.read(|t| read::get_stream_by_id(t, s)).unwrap().unwrap();
+    assert_eq!(retired.name, format!(".deleted-{s}-logs"));
+    assert_ne!(f.stream("logs"), s, "name is free for re-creation");
+    // Not purged while a split row still references it.
+    assert!(matches!(f.run(3, Command::PurgeDeletedStreams { limit: 100 }), Reply::Count(0)));
+    f.run(4, Command::DeleteSplits { split_ids: vec!["a".into()] });
+    assert!(matches!(f.run(5, Command::PurgeDeletedStreams { limit: 100 }), Reply::Count(1)));
+    assert!(f.store.read(|t| read::get_stream_by_id(t, s)).unwrap().is_none());
+}
+
+#[test]
+fn tombstones_raise_resequence_page_and_purge() {
+    let f = fixture();
+    let s = f.stream("docs");
+    let up = |now, doc: &str, before| {
+        f.run(now, Command::UpsertTombstones {
+            items: vec![TombstoneEntry { stream_id: s, doc_id: doc.into(), before_seq: before }],
+        })
+    };
+    up(1, "x", 10);
+    up(1, "y", 10);
+    assert!(matches!(up(2, "x", 5), Reply::Count(0)), "a lower bound is ignored");
+    assert!(matches!(up(3, "x", 20), Reply::Count(1)));
+    let page = f.store.read(|t| read::tombstones_since(t, s, 0, 10)).unwrap();
+    assert_eq!(
+        page.iter().map(|(_, d, b)| (d.as_str(), *b)).collect::<Vec<_>>(),
+        [("y", 10), ("x", 20)],
+        "a raised tombstone is re-sequenced after the others"
+    );
+    let after_first = f.store.read(|t| read::tombstones_since(t, s, page[0].0, 10)).unwrap();
+    assert_eq!(after_first.len(), 1);
+    let bounds = f
+        .store
+        .read(|t| read::tombstone_bounds(t, &[(s, "x".into()), (s, "zzz".into())]))
+        .unwrap();
+    assert_eq!(bounds, [(s, "x".to_string(), 20)]);
+
+    // A split that has applied nothing pins every tombstone.
+    f.split(4, s, "sp", 0, 1, true);
+    let purge = |now| f.run(now, Command::PurgeTombstones { grace_ms: 10, limit: 100 });
+    assert!(matches!(purge(1_000), Reply::Count(0)));
+    let max_seq = page.iter().map(|(seq, _, _)| *seq).max().unwrap();
+    f.run(5, Command::MarkTombstonesApplied { split_id: "sp".into(), through_seq: max_seq });
+    assert!(matches!(purge(1_000), Reply::Count(2)));
+    assert!(f.store.read(|t| read::tombstones_since(t, s, 0, 10)).unwrap().is_empty());
+}
+
+#[test]
+fn placement_rows_summaries_and_under_replication() {
+    let f = fixture();
+    for n in ["n1", "n2", "n3"] {
+        f.run(0, Command::RegisterNode { id: n.into(), roles: vec![], address: None });
+    }
+    let rec = |now, key: &str, node: &str, only| {
+        f.run(now, Command::RecordLocations {
+            entries: vec![LocationEntry { storage_key: key.into(), node_id: node.into(), size_bytes: 7 }],
+            only_if_known: only,
+        })
+    };
+    assert!(matches!(rec(1, "k1", "n1", true), Reply::Inserted(v) if v == [None]));
+    assert!(matches!(rec(1, "k1", "n1", false), Reply::Inserted(v) if v == [Some(true)]));
+    assert!(matches!(rec(2, "k1", "n1", true), Reply::Inserted(v) if v == [Some(false)]));
+    rec(1, "k1", "n2", false);
+    rec(1, "k2", "n3", false);
+    let held = f.store.read(|t| read::node_held_bytes(t)).unwrap();
+    assert_eq!(held.get("n1"), Some(&7));
+
+    let live: HashSet<String> = ["n1", "n2"].iter().map(|s| s.to_string()).collect();
+    let under = f
+        .store
+        .read(|t| read::under_replicated_keys(t, 2, &live, 100, 10, 10))
+        .unwrap();
+    assert_eq!(under, [("k2".to_string(), 0)], "k2's only holder is not live");
+
+    assert_eq!(
+        f.store.read(|t| read::stray_object_keys(t, 100, 10, 10)).unwrap(),
+        ["k1", "k2"],
+        "no split references either key"
+    );
+    assert_eq!(
+        f.store.read(|t| read::object_keys_with_prefix(t, "k")).unwrap(),
+        ["k1", "k2"]
+    );
+
+    // Expire n1 and n3: n1's k1 row goes (n2 still holds it), n3's k2 row
+    // is k2's last copy and stays.
+    let r = f.run(3, Command::ExpireNodes { ids: vec!["n1".into(), "n3".into()] });
+    assert!(matches!(r, Reply::Count(2)));
+    let holders = |k: &str| -> Vec<String> {
+        f.store.read(|t| read::holders(t, k)).unwrap().into_iter().map(|(n, _)| n).collect()
+    };
+    assert_eq!(holders("k1"), ["n2"]);
+    assert_eq!(holders("k2"), ["n3"]);
+
+    f.run(4, Command::RemoveLocations { entries: vec![("k1".into(), None)] });
+    assert!(holders("k1").is_empty());
+    assert!(!f.store.read(|t| read::object_known(t, "k1")).unwrap());
+}
+
+#[test]
+fn users_sessions_and_api_keys() {
+    let f = fixture();
+    let first = f.run(1, Command::UpsertUser {
+        username: "alice".into(),
+        password_hash: "h".into(),
+        role: "user".into(),
+        streams: vec!["*".into()],
+        admin_if_first: true,
+    });
+    let Reply::User(alice, true) = first else { panic!("{first:?}") };
+    assert_eq!(alice.role, "admin", "the first user is the bootstrap admin");
+    let second = f.run(2, Command::UpsertUser {
+        username: "bob".into(),
+        password_hash: "h".into(),
+        role: "user".into(),
+        streams: vec![],
+        admin_if_first: true,
+    });
+    let Reply::User(bob, false) = second else { panic!("{second:?}") };
+    assert_eq!(bob.role, "user");
+
+    f.run(3, Command::CreateSession { token_hash: "t1".into(), user_id: bob.id as i64, expires_ms: 100 });
+    assert!(f.store.read(|t| read::session_user(t, "t1", 99)).unwrap().is_some());
+    assert!(f.store.read(|t| read::session_user(t, "t1", 100)).unwrap().is_none());
+    f.run(4, Command::DeleteUser { username: "bob".into() });
+    assert!(f.store.read(|t| read::session_user(t, "t1", 0)).unwrap().is_none(), "sessions cascade");
+
+    f.run(5, Command::CreateApiKey { name: "k".into(), key_hash: "h1".into(), actions: vec![], streams: vec![] });
+    let r = f.run(6, Command::CreateApiKey { name: "other".into(), key_hash: "h1".into(), actions: vec![], streams: vec![] });
+    assert!(matches!(err(r), ApplyError::Conflict(_)));
+    f.run(7, Command::CreateApiKey { name: "k".into(), key_hash: "h2".into(), actions: vec![], streams: vec![] });
+    assert!(f.store.read(|t| read::api_key_by_hash(t, "h1")).unwrap().is_none(), "rotated hash");
+    assert!(f.store.read(|t| read::api_key_by_hash(t, "h2")).unwrap().is_some());
+}
+
+#[test]
+fn alerts_schedule_and_scrolls_expire() {
+    let f = fixture();
+    let r = f.run(0, Command::UpsertAlert {
+        name: "a".into(),
+        stream: "s".into(),
+        query: serde_json::json!({}),
+        condition_op: "gt".into(),
+        threshold: 1,
+        window_secs: 60,
+        interval_secs: 60,
+        webhook_url: "http://x".into(),
+        enabled: true,
+    });
+    assert!(matches!(r, Reply::Alert(_)));
+    assert_eq!(f.store.read(|t| read::due_alerts(t, 0)).unwrap().len(), 1);
+    f.run(1_000, Command::RecordAlertRun { name: "a".into(), status: "ok".into(), count: Some(3) });
+    assert!(f.store.read(|t| read::due_alerts(t, 60_000)).unwrap().is_empty());
+    assert_eq!(f.store.read(|t| read::due_alerts(t, 61_001)).unwrap().len(), 1);
+
+    f.run(0, Command::CreateScroll {
+        id: "sc".into(),
+        stream: "s".into(),
+        request: serde_json::json!({}),
+        cursor: None,
+        total: serde_json::json!(5),
+        expires_ms: 100,
+    });
+    f.run(50, Command::AdvanceScroll { id: "sc".into(), cursor: Some(serde_json::json!([1])), expires_ms: Some(200) });
+    let sc = f.store.read(|t| read::get_scroll(t, "sc", 150)).unwrap().unwrap();
+    assert_eq!(sc.cursor, Some(serde_json::json!([1])));
+    assert!(matches!(f.run(150, Command::PurgeExpired { limit: 10 }), Reply::Count(0)));
+    assert!(matches!(f.run(200, Command::PurgeExpired { limit: 10 }), Reply::Count(1)));
+}
+
+#[test]
+fn snapshot_round_trips_every_table() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1, s, "a", 0, 10, true);
+    f.run(1, Command::RecordLocations {
+        entries: vec![LocationEntry { storage_key: "k".into(), node_id: "n".into(), size_bytes: 1 }],
+        only_if_known: false,
+    });
+    let snap = f._dir.path().join("snap.bin");
+    f.store.export_with(&snap, |_| Ok(())).unwrap();
+
+    let g = fixture();
+    g.stream("junk");
+    g.store.import(&snap).unwrap();
+    assert!(g.store.read(|t| read::get_stream(t, "junk")).unwrap().is_none(), "import replaces state");
+    assert_eq!(
+        g.store.read(|t| read::splits_for_query(t, s, None, None, 10)).unwrap().len(),
+        1
+    );
+    assert_eq!(g.store.read(|t| read::holders(t, "k")).unwrap().len(), 1);
+    // Counters survive: the next stream id continues after the snapshot's.
+    assert!(g.stream("next") > s);
+}

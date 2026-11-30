@@ -1030,9 +1030,11 @@ async fn flush_inner(
     if let Err(e) = inner.storage.put_file(&key, &packaged.file_path).await {
         return Err((IngestError::Storage(e), batch));
     }
+    // One replicated command registers the split and makes it searchable
+    // (the object is already durable in storage).
     if let Err(e) = inner
         .metastore
-        .stage_split(&rsearch_metastore::NewSplit {
+        .stage_and_publish_split(&rsearch_metastore::NewSplit {
             split_id: &packaged.meta.split_id,
             stream_id,
             storage_key: &key,
@@ -1054,9 +1056,6 @@ async fn flush_inner(
         })
         .await
     {
-        return Err((IngestError::Metastore(e), batch));
-    }
-    if let Err(e) = inner.metastore.publish_split(&packaged.meta.split_id).await {
         return Err((IngestError::Metastore(e), batch));
     }
     Ok(Some((packaged.meta.split_id, indexed)))
