@@ -183,3 +183,30 @@ async fn membership_change(
         Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
     }
 }
+
+/// GET /_rsearch/cluster/safe_mode — whether restore safe mode is on.
+pub async fn get_safe_mode(State(state): State<AppState>) -> Response {
+    match state.metastore.safe_mode().await {
+        Ok(on) => Json(json!({"safe_mode": on})).into_response(),
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}
+
+/// POST (enter) / DELETE (leave) /_rsearch/cluster/safe_mode. Leaving
+/// resumes GC, retention, merges and orphan sweeps; do it only once every
+/// node has rejoined and reconciled after a restore.
+pub async fn set_safe_mode(
+    State(state): State<AppState>,
+    method: axum::http::Method,
+) -> Response {
+    let on = method == axum::http::Method::POST;
+    match state.metastore.set_safe_mode(on).await {
+        Ok(()) => {
+            state
+                .audit(if on { "safe_mode_on" } else { "safe_mode_off" }, "metastore", "operator request")
+                .await;
+            Json(json!({"acknowledged": true, "safe_mode": on})).into_response()
+        }
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}

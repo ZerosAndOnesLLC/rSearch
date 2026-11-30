@@ -20,6 +20,9 @@ pub(crate) struct LivenessView {
     pub(crate) ages_ms: HashMap<String, u64>,
     /// The heartbeating node's draining flag.
     pub(crate) draining: bool,
+    /// The leader's wall clock when it answered (for skew estimates).
+    #[serde(default)]
+    pub(crate) leader_now_ms: i64,
 }
 
 /// A heartbeat sent to the leader.
@@ -42,6 +45,8 @@ pub(crate) struct Liveness {
     leader: Mutex<LeaderSide>,
     /// The last view received from a leader, and when.
     cached: Mutex<Option<(Instant, HashMap<String, u64>)>>,
+    /// Estimated leader clock minus local clock, ms.
+    skew_ms: std::sync::atomic::AtomicI64,
 }
 
 impl Liveness {
@@ -70,6 +75,14 @@ impl Liveness {
             .iter()
             .map(|(id, at)| (id.clone(), at.elapsed().as_millis() as u64))
             .collect()
+    }
+
+    pub(crate) fn set_skew(&self, skew_ms: i64) {
+        self.skew_ms.store(skew_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn clock_skew_ms(&self) -> i64 {
+        self.skew_ms.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn set_cached(&self, ages_ms: HashMap<String, u64>) {

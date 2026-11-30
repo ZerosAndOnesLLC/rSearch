@@ -231,7 +231,7 @@ impl RaftNode {
             meta_dir: opts.meta_dir.clone(),
             runtime: std::sync::Mutex::new(Some(runtime)),
         };
-        if !node.raft.is_initialized().await.map_err(unavailable)? {
+        if !node.raft.is_initialized().await.map_err(unavailable)? && !node.force_bootstrap() {
             validate_formation(&opts)?;
         }
         Ok(node)
@@ -257,13 +257,24 @@ impl RaftNode {
         if self.raft.is_initialized().await.map_err(unavailable)? {
             return Ok(());
         }
-        if opts.bootstrap_single_node {
+        let forced = self.force_bootstrap();
+        if opts.bootstrap_single_node || forced {
             let uuid = uuid::Uuid::new_v4().to_string();
             self.set_cluster(&uuid)?;
             let mut members = BTreeMap::new();
             members.insert(self.node_id.clone(), MetaNode { addr: self.addr.clone() });
             self.raft.initialize(members).await.map_err(unavailable)?;
-            info!(node = %self.node_id, cluster = %uuid, "formed single-node metastore cluster");
+            if forced {
+                std::fs::remove_file(self.meta_dir.join(crate::offline::FORCE_BOOTSTRAP))?;
+                warn!(
+                    node = %self.node_id,
+                    cluster = %uuid,
+                    "formed a NEW single-voter metastore cluster from recovered state; \
+                     wipe meta/ on every other node and rejoin it via cluster.seed_nodes"
+                );
+            } else {
+                info!(node = %self.node_id, cluster = %uuid, "formed single-node metastore cluster");
+            }
             return Ok(());
         }
         if opts.initial_voters.iter().any(|v| v == &self.node_id) {
@@ -679,6 +690,15 @@ impl RaftNode {
             }
             _ => Err(RpcFailure::new(404, "unknown metastore rpc")),
         }
+    }
+
+    /// A recovery tool asked for a fresh one-voter bootstrap.
+    fn force_bootstrap(&self) -> bool {
+        self.meta_dir.join(crate::offline::FORCE_BOOTSTRAP).exists()
+    }
+
+    pub(crate) fn meta_dir(&self) -> &Path {
+        &self.meta_dir
     }
 
     pub(crate) fn transport(&self) -> &Arc<dyn PeerTransport> {

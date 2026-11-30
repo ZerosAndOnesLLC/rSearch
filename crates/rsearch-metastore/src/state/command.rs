@@ -194,6 +194,8 @@ pub(crate) enum Command {
     // ---- housekeeping ----
     /// Drop expired sessions and scroll contexts (bounded).
     PurgeExpired { limit: u64 },
+    /// Enter/leave restore safe mode (destructive control jobs paused).
+    SetSafeMode { on: bool },
 }
 
 impl Command {
@@ -235,6 +237,7 @@ impl Command {
             Command::AdvanceScroll { .. } => "advance_scroll",
             Command::DeleteScrolls { .. } => "delete_scrolls",
             Command::PurgeExpired { .. } => "purge_expired",
+            Command::SetSafeMode { .. } => "set_safe_mode",
         }
     }
 }

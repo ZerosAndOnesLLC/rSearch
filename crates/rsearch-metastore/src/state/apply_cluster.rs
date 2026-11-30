@@ -611,3 +611,21 @@ pub(crate) fn purge_expired<T: TxnMut>(txn: &T, now: i64, limit: u64) -> StoreRe
     n += ids.len() as u64;
     Ok(Reply::Count(n))
 }
+
+// ---- safe mode ----
+
+/// META key of the restore safe-mode flag.
+pub(crate) const KEY_SAFE_MODE: &[u8] = b"safe_mode";
+
+pub(crate) fn set_safe_mode<T: TxnMut>(txn: &T, on: bool) -> StoreResult<Reply> {
+    if on {
+        txn.put_raw(META, KEY_SAFE_MODE, b"1")?;
+    } else {
+        txn.del(META, KEY_SAFE_MODE)?;
+    }
+    Ok(Reply::Unit)
+}
+
+pub(crate) fn safe_mode<T: Txn>(txn: &T) -> StoreResult<bool> {
+    txn.exists(META, KEY_SAFE_MODE)
+}

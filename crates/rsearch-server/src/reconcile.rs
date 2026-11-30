@@ -113,6 +113,10 @@ async fn reconcile(
         }
     };
     let files_on_disk = keys.len() as u64;
+    // After a metastore restore, files this replica doesn't know are most
+    // likely splits written after the backup: never sweep them; record
+    // them so the control leader can re-register them from their footers.
+    let safe_mode = metastore.safe_mode().await.unwrap_or(true);
     let mut announced = 0u64;
     let mut swept = 0u64;
     let mut swept_bytes = 0u64;
@@ -130,6 +134,14 @@ async fn reconcile(
             Ok(Some(true)) => announced += 1,
             // Row already existed; the refresh is not an announce.
             Ok(Some(false)) => {}
+            Ok(None) if safe_mode => {
+                if key.starts_with("streams/") && key.ends_with(".split") {
+                    match metastore.record_object_location(&key, node_id, size as i64).await {
+                        Ok(()) => announced += 1,
+                        Err(e) => warn!(key, error = %e, "reconcile: recording unknown split failed"),
+                    }
+                }
+            }
             Ok(None) => {
                 if sweep_orphan(fs, metastore, node_id, &key, size).await {
                     swept += 1;

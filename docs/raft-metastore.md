@@ -271,18 +271,32 @@ bootstrap_single_node = false                    # true = dev single node, no se
 - **`rsearch metastore force-new-cluster --data-dir …`** is for losing quorum while a voter
   survives. It rewrites the surviving voter's membership to itself alone and keeps every
   committed entry, so nothing committed is lost. It is preferred over restore.
-- **`rsearch metastore restore <snapshot> --data-dir …`** is for losing every voter's disk. It
-  builds `state.redb` from the snapshot and starts the cluster in **safe mode**:
-  - GC, stray sweep, reconcile sweep, retention and merge are all disabled;
-  - a recovery pass scans storage and re-registers split files the snapshot doesn't know, from
-    their split footers;
-  - safe mode exits automatically once the pass finishes cleanly, or by admin call.
+- **`rsearch metastore restore <snapshot> [--yes]`** is for losing every voter's disk. It
+  rebuilds `state.redb` from the backup and the node starts a **new** cluster in **safe mode**:
+  - GC, stray sweep, reconcile orphan sweep, retention, merges, compaction, schema upgrades and
+    node expiry are all paused (an unreadable flag counts as "on");
+  - reconcile on every node records unknown local split files instead of sweeping them, and the
+    leader re-registers them as published splits from their self-describing footers
+    (`tombstone_seq_applied = 0`, so every tombstone is re-applied);
+  - split rows whose object is gone (GC'd after the backup) are retired once;
+  - safe mode ends after at least 10 minutes **and** 3 consecutive passes that found nothing new,
+    or by `DELETE /_rsearch/cluster/safe_mode`.
+- **Known limitation:** a merge that finished after the backup, while its source files were still
+  inside GC grace, comes back as the merged split *and* its sources, so those documents can be
+  duplicated until the next merge of the stream. Keep `backup_interval_secs` well below how far
+  back a restore may need to reach.
+- After either recovery, **every other node must wipe `<data_dir>/meta` and rejoin** through
+  `cluster.seed_nodes`; the new cluster id makes a node that was not wiped refuse to mix
+  histories. Promote control nodes back to voters with `POST /_rsearch/cluster/voters/{id}`.
 
 ## Ops surface
 
 - `rsearch metastore dump [--table T]` and `rsearch metastore get <table> <key>` read a stopped
   node's `state.redb` offline. These are the first CLI subcommands.
-- `GET /_rsearch/internal/meta/{dump,get}` serves the same reads online, behind the token.
+- `GET /_rsearch/internal/debug/dump[?table=T]` and `GET /_rsearch/internal/debug/get?table=&key=`
+  serve the same reads online, behind the cluster token.
+- `GET /_rsearch/cluster/metastore` (status), `GET|POST|DELETE /_rsearch/cluster/safe_mode`,
+  `POST|DELETE /_rsearch/cluster/voters/{id}`, `DELETE /_rsearch/cluster/members/{id}`.
 - The test, cluster and bench scripts use these instead of `psql`.
 - Metrics:
   - `rsearch_raft_term`, `rsearch_raft_commit_index`, `rsearch_raft_applied_index`,

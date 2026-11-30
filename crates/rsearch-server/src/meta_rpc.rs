@@ -13,7 +13,8 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::extract::Query;
+use axum::routing::{get, post};
 use axum::body::Bytes;
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -100,6 +101,10 @@ pub struct MetaRpcState {
     pub metastore: Arc<OnceLock<Metastore>>,
     /// Digest of the cluster token; None = no peers allowed (single node).
     pub token_digest: Option<String>,
+    /// Where pushed metastore backups are kept (`<data_dir>/meta-backup`).
+    pub backup_dir: PathBuf,
+    /// Backups kept.
+    pub backup_keep: usize,
 }
 
 fn authorize(state: &MetaRpcState, headers: &HeaderMap) -> Result<(), Response> {
@@ -139,6 +144,9 @@ fn reply(result: Result<Vec<u8>, RpcFailure>) -> Response {
 pub fn router(state: MetaRpcState) -> Router {
     Router::new()
         .route("/_rsearch/internal/raft/snapshot", post(snapshot))
+        .route("/_rsearch/internal/meta/backup", post(backup))
+        .route("/_rsearch/internal/debug/dump", get(debug_dump))
+        .route("/_rsearch/internal/debug/get", get(debug_get))
         .route("/_rsearch/internal/raft/{kind}", post(raft_rpc))
         .route("/_rsearch/internal/meta/{kind}", post(meta_rpc))
         // Raft append batches can be large; snapshots stream to disk.
@@ -200,6 +208,76 @@ async fn snapshot(State(state): State<MetaRpcState>, headers: HeaderMap, request
         Err(e) => {
             let _ = tokio::fs::remove_file(&path).await;
             (StatusCode::BAD_REQUEST, format!("snapshot upload: {e}")).into_response()
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DebugQuery {
+    table: Option<String>,
+    key: Option<String>,
+}
+
+/// GET /_rsearch/internal/debug/dump[?table=T] — this node's replica as
+/// JSON lines (cluster-token auth; for scripts and operators).
+async fn debug_dump(State(state): State<MetaRpcState>, headers: HeaderMap, Query(q): Query<DebugQuery>) -> Response {
+    if let Err(r) = authorize(&state, &headers) {
+        return r;
+    }
+    let ms = match metastore(&state) {
+        Ok(ms) => ms,
+        Err(r) => return r,
+    };
+    match ms.dump(q.table).await {
+        Ok(rows) => {
+            let mut out = String::new();
+            for row in rows {
+                out.push_str(&serde_json::to_string(&row).unwrap_or_default());
+                out.push('\n');
+            }
+            ([(axum::http::header::CONTENT_TYPE, "application/x-ndjson")], out).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// GET /_rsearch/internal/debug/get?table=T&key=K — one replica row.
+async fn debug_get(State(state): State<MetaRpcState>, headers: HeaderMap, Query(q): Query<DebugQuery>) -> Response {
+    if let Err(r) = authorize(&state, &headers) {
+        return r;
+    }
+    let ms = match metastore(&state) {
+        Ok(ms) => ms,
+        Err(r) => return r,
+    };
+    let (Some(table), Some(key)) = (q.table, q.key) else {
+        return (StatusCode::BAD_REQUEST, "table and key are required").into_response();
+    };
+    match ms.get_row(&table, &key).await {
+        Ok(Some(v)) => axum::Json(v).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// Streamed backup push from the leader: same framing as snapshots.
+async fn backup(State(state): State<MetaRpcState>, headers: HeaderMap, request: Request) -> Response {
+    if let Err(r) = authorize(&state, &headers) {
+        return r;
+    }
+    let ms = match metastore(&state) {
+        Ok(ms) => ms,
+        Err(r) => return r,
+    };
+    let path = ms.backup_inbox();
+    match receive_snapshot(request.into_body(), &path).await {
+        Ok(header) => reply(
+            ms.accept_backup(&header, path, &state.backup_dir, state.backup_keep)
+                .await,
+        ),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            (StatusCode::BAD_REQUEST, format!("backup upload: {e}")).into_response()
         }
     }
 }

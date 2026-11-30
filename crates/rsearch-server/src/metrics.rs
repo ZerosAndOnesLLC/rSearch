@@ -47,6 +47,59 @@ fn counter(out: &mut String, name: &str, help: &str, value: u64) {
     let _ = writeln!(out, "{name} {value}");
 }
 
+fn gauge_signed(out: &mut String, name: &str, help: &str, value: i64) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+/// Seconds since the newest metastore backup on this node, if any.
+fn newest_backup_age_secs(dir: &std::path::Path) -> Option<u64> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".snap"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs())
+}
+
+async fn metastore_metrics(out: &mut String, state: &AppState) {
+    let m = state.metastore.metastore_metrics();
+    gauge(out, "rsearch_raft_term", "Current metastore Raft term (increments with every election).", m.term);
+    gauge(out, "rsearch_raft_is_leader", "1 while this node leads the metastore Raft group.", m.is_leader as u64);
+    gauge(out, "rsearch_raft_has_leader", "1 while this node knows a metastore leader.", m.has_leader as u64);
+    gauge(out, "rsearch_raft_last_log_index", "Last index in this node's metastore log.", m.last_log_index);
+    gauge(out, "rsearch_raft_commit_index", "Highest committed metastore log index known here.", m.committed_index);
+    gauge(out, "rsearch_raft_applied_index", "Highest metastore log index applied to the local replica.", m.applied_index);
+    gauge(out, "rsearch_raft_snapshot_index", "Metastore log index covered by the latest snapshot.", m.snapshot_index);
+    gauge(out, "rsearch_raft_voters", "Metastore voting members.", m.voters);
+    gauge(out, "rsearch_raft_learners", "Metastore non-voting members.", m.learners);
+    gauge(
+        out,
+        "rsearch_raft_max_follower_lag",
+        "Leader only: the most entries any metastore member is behind.",
+        m.max_follower_lag,
+    );
+    if let Some(age) = m.quorum_ack_age_ms {
+        gauge(out, "rsearch_raft_quorum_ack_age_ms", "Leader only: ms since a quorum last acknowledged it.", age);
+    }
+    gauge(out, "rsearch_metastore_ready", "1 once the local metastore replica serves reads.", m.ready as u64);
+    if let Ok(safe) = state.metastore.safe_mode().await {
+        gauge(out, "rsearch_metastore_safe_mode", "1 while restore safe mode pauses destructive jobs.", safe as u64);
+    }
+    gauge_signed(
+        out,
+        "rsearch_clock_skew_ms",
+        "Estimated metastore-leader clock minus this node's clock, ms (NTP is required).",
+        m.clock_skew_ms,
+    );
+    if let Some(age) = newest_backup_age_secs(&state.backup_dir) {
+        gauge(out, "rsearch_metastore_backup_age_seconds", "Seconds since the newest metastore backup on this node.", age);
+    }
+}
+
 fn gauge(out: &mut String, name: &str, help: &str, value: u64) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} gauge");
@@ -62,6 +115,8 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         "1 while this node is draining (refusing bulk ingest ahead of decommission).",
         state.draining.load(Ordering::Relaxed) as u64,
     );
+
+    metastore_metrics(&mut out, &state).await;
 
     if let Some(pipeline) = &state.pipeline {
         let m = pipeline.metrics();

@@ -16,11 +16,12 @@ mod api_tombstones;
 mod error;
 mod liveness;
 mod metastore;
+pub mod offline;
 mod raft;
 mod state;
 mod types;
 
-pub use api_cluster::ClusterStatus;
+pub use api_cluster::{ClusterStatus, MetastoreMetrics};
 pub use error::{MetastoreError, MetastoreResult};
 pub use metastore::{LeadershipGuard, Metastore, MetastoreOptions};
 pub use raft::network::{PeerTransport, TransportError};

@@ -128,6 +128,7 @@ impl Metastore {
             .leader_addr()
             .ok_or_else(|| MetastoreError::Unavailable("no metastore leader".into()))?;
         let body = serde_json::to_vec(&hb).map_err(|e| MetastoreError::Storage(e.to_string()))?;
+        let sent = Self::now_ms();
         let resp = self
             .inner
             .node
@@ -138,6 +139,11 @@ impl Metastore {
         let view: LivenessView =
             serde_json::from_slice(&resp).map_err(|e| MetastoreError::Unavailable(e.to_string()))?;
         self.inner.liveness.set_cached(view.ages_ms.clone());
+        // Leader time at the midpoint of the round trip vs ours.
+        let midpoint = sent + (Self::now_ms() - sent) / 2;
+        if view.leader_now_ms > 0 {
+            self.inner.liveness.set_skew(view.leader_now_ms - midpoint);
+        }
         Ok(view.draining)
     }
 
@@ -171,6 +177,7 @@ impl Metastore {
         Ok(LivenessView {
             ages_ms: self.inner.liveness.leader_view(),
             draining,
+            leader_now_ms: Self::now_ms(),
         })
     }
 

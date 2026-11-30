@@ -493,3 +493,62 @@ async fn state_survives_restart_and_snapshots() {
         Err(MetastoreError::Config(_))
     ));
 }
+
+#[tokio::test]
+async fn backup_restore_and_force_new_cluster() {
+    let dir = tempfile::tempdir().unwrap();
+    let backups = dir.path().join("meta-backup");
+    let (uuid_before, backup) = {
+        let ms = open_at(dir.path()).await;
+        ms.ensure_stream("before-backup").await.unwrap();
+        let first = ms.export_backup(&backups, 2).await.unwrap();
+        // Keep a copy: later exports prune the oldest.
+        let backup = dir.path().join("kept.snap");
+        std::fs::copy(&first, &backup).unwrap();
+        ms.ensure_stream("after-backup").await.unwrap();
+        // Pruning keeps the newest `keep`.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            ms.export_backup(&backups, 2).await.unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 2);
+        let uuid = ms.cluster_status().cluster_uuid;
+        ms.shutdown().await;
+        (uuid, backup)
+    };
+
+    // Inspect a stopped node offline.
+    let mut out = Vec::new();
+    let n = rsearch_metastore::offline::dump(&dir.path().join("meta"), Some("streams_by_name"), &mut out).unwrap();
+    assert_eq!(n, 2);
+    assert!(String::from_utf8_lossy(&out).contains("after-backup"));
+    assert!(rsearch_metastore::offline::get(&dir.path().join("meta"), "streams_by_name", "before-backup")
+        .unwrap()
+        .is_some());
+
+    // Quorum lost, this voter survived: a new cluster keeps everything.
+    rsearch_metastore::offline::force_new_cluster(&dir.path().join("meta")).unwrap();
+    {
+        let mut opts = options(dir.path());
+        // The recovery marker overrides formation settings once.
+        opts.bootstrap_single_node = false;
+        opts.seed_nodes = vec!["http://unreachable:9200".into()];
+        let ms = Metastore::open(opts, Arc::new(NoPeers)).await.unwrap();
+        ms.wait_ready(Duration::from_secs(10)).await.unwrap();
+        assert_ne!(ms.cluster_status().cluster_uuid, uuid_before, "a new cluster id");
+        assert!(ms.get_stream("after-backup").await.is_ok());
+        assert!(!ms.safe_mode().await.unwrap());
+        ms.ensure_stream("post-recovery").await.unwrap();
+        ms.shutdown().await;
+    }
+
+    // Every voter lost: restore the older backup into a fresh directory.
+    let fresh = tempfile::tempdir().unwrap();
+    rsearch_metastore::offline::restore(&fresh.path().join("meta"), &backup).unwrap();
+    let ms = open_at(fresh.path()).await;
+    assert!(ms.get_stream("before-backup").await.is_ok());
+    assert!(ms.get_stream("after-backup").await.is_err(), "newer than the backup");
+    assert!(ms.safe_mode().await.unwrap(), "restore starts in safe mode");
+    ms.set_safe_mode(false).await.unwrap();
+    assert!(!ms.safe_mode().await.unwrap());
+}

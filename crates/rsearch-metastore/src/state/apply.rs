@@ -150,6 +150,7 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
         } => cluster::advance_scroll(txn, id, cursor.as_ref(), *expires_ms),
         Command::DeleteScrolls { ids } => cluster::delete_scrolls(txn, ids.as_deref()),
         Command::PurgeExpired { limit } => cluster::purge_expired(txn, now, *limit),
+        Command::SetSafeMode { on } => cluster::set_safe_mode(txn, *on),
     }?;
     Ok(reply)
 }

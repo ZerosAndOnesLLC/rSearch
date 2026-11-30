@@ -47,6 +47,90 @@ struct Cli {
     /// Overrides the config file.
     #[arg(long)]
     roles: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Offline metastore tools. Run them with the node stopped; they act
+    /// on `<node.data_dir>/meta`.
+    Metastore {
+        #[command(subcommand)]
+        op: MetastoreOp,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum MetastoreOp {
+    /// Print every row (or one table's) as JSON lines.
+    Dump {
+        /// Only this table (e.g. streams, splits, nodes, locations).
+        #[arg(long)]
+        table: Option<String>,
+    },
+    /// Print one row: a numeric key for id-keyed tables, else a name.
+    Get { table: String, key: String },
+    /// Quorum lost but this voter survived: make it the only voter of a
+    /// NEW cluster on its next start, keeping everything it applied. Every
+    /// other node must then wipe `<data_dir>/meta` and rejoin.
+    ForceNewCluster {
+        /// Confirm (this changes cluster identity).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Every voter lost: rebuild this node's metastore from a backup
+    /// (`meta-backup/meta-*.snap`). The node starts a NEW cluster in safe
+    /// mode; every other node must wipe `<data_dir>/meta` and rejoin.
+    Restore {
+        /// Backup snapshot file.
+        snapshot: PathBuf,
+        /// Replace an existing `<data_dir>/meta`.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn run_metastore_tool(op: MetastoreOp, config: &RsearchConfig) -> anyhow::Result<()> {
+    let meta_dir = PathBuf::from(&config.node.data_dir).join("meta");
+    match op {
+        MetastoreOp::Dump { table } => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            rsearch_metastore::offline::dump(&meta_dir, table.as_deref(), &mut out)?;
+        }
+        MetastoreOp::Get { table, key } => match rsearch_metastore::offline::get(&meta_dir, &table, &key)? {
+            Some(value) => println!("{value}"),
+            None => anyhow::bail!("no row '{key}' in {table}"),
+        },
+        MetastoreOp::ForceNewCluster { yes } => {
+            anyhow::ensure!(yes, "force-new-cluster creates a new cluster identity; re-run with --yes");
+            rsearch_metastore::offline::force_new_cluster(&meta_dir)?;
+            println!(
+                "{} will form a new single-voter cluster on its next start. Wipe <data_dir>/meta on \
+                 every other node and restart them with cluster.seed_nodes pointing here; promote \
+                 control nodes with POST /_rsearch/cluster/voters/<id>.",
+                meta_dir.display()
+            );
+        }
+        MetastoreOp::Restore { snapshot, yes } => {
+            if meta_dir.join("state.redb").exists() {
+                anyhow::ensure!(yes, "{} already has metastore state; re-run with --yes to replace it", meta_dir.display());
+                std::fs::remove_dir_all(&meta_dir)?;
+            }
+            rsearch_metastore::offline::restore(&meta_dir, &snapshot)?;
+            println!(
+                "restored {} from {}. The node starts a new cluster in safe mode (no GC, \
+                 retention, merges or orphan sweeps) and re-registers newer split files; check \
+                 GET /_rsearch/cluster/safe_mode. Wipe <data_dir>/meta on every other node and \
+                 rejoin them.",
+                meta_dir.display(),
+                snapshot.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -56,6 +140,9 @@ async fn main() -> anyhow::Result<()> {
     allocator::enable_background_purge();
 
     let config = RsearchConfig::load(cli.config.as_deref()).context("loading configuration")?;
+    if let Some(Command::Metastore { op }) = cli.command {
+        return run_metastore_tool(op, &config);
+    }
     let roles: Vec<Role> = match cli.roles.as_deref() {
         Some(s) => parse_roles(s).map_err(|e| anyhow::anyhow!(e))?,
         None => config.node.roles.clone(),
@@ -111,6 +198,8 @@ async fn main() -> anyhow::Result<()> {
         metastore: std::sync::Arc::new(std::sync::OnceLock::new()),
         token_digest: (!config.cluster.internal_token.is_empty())
             .then(|| rsearch_common::crypto::token_digest(&config.cluster.internal_token)),
+        backup_dir: PathBuf::from(&config.node.data_dir).join("meta-backup"),
+        backup_keep: config.metastore.backup_keep,
     };
     let swap = meta_rpc::SwapRouter::new(meta_rpc::starting_router(meta_rpc::router(meta_state.clone())));
     let server = spawn_http(&config, swap.app()).await?;

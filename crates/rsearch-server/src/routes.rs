@@ -147,6 +147,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/_rsearch/cluster/metastore", get(crate::admin_api::metastore_status))
         .route(
+            "/_rsearch/cluster/safe_mode",
+            get(crate::admin_api::get_safe_mode)
+                .post(crate::admin_api::set_safe_mode)
+                .delete(crate::admin_api::set_safe_mode),
+        )
+        .route(
             "/_rsearch/cluster/voters/{id}",
             post(crate::admin_api::promote_voter).delete(crate::admin_api::demote_voter),
         )
@@ -265,13 +271,24 @@ async fn cluster_health(State(state): State<AppState>) -> Json<Value> {
         .map(|n| n.len() as i64)
         .unwrap_or(1)
         .max(1);
+    // red: no metastore quorum/leader or this replica can't serve reads;
+    // yellow: restore safe mode, or a member far behind the leader.
+    let m = state.metastore.metastore_metrics();
+    let safe_mode = state.metastore.safe_mode().await.unwrap_or(false);
+    let status = if !m.has_leader || !m.ready {
+        "red"
+    } else if safe_mode || m.max_follower_lag > 10_000 {
+        "yellow"
+    } else {
+        "green"
+    };
     Json(json!({
         "cluster_name": state.cluster_name,
-        "status": "green",
+        "status": status,
         "timed_out": false,
         "number_of_nodes": nodes,
         "number_of_data_nodes": nodes,
-        "discovered_master": true,
+        "discovered_master": m.has_leader,
         "active_primary_shards": 0,
         "active_shards": 0,
         "relocating_shards": 0,

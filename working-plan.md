@@ -438,10 +438,11 @@ per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
 - [x] 15.6 Liveness: leader-held heartbeats, liveness map in heartbeat replies
       cached on every node, durable registry (`RegisterNode`/`TouchNodes`),
       new-leader hold for repair/expire/stray/drain.
-- [ ] 15.7 Backup & DR: `meta-backup/` on voters (+ `_meta-backup/` on s3,
+- [x] 15.7 Backup & DR: `meta-backup/` on voters (+ `_meta-backup/` on s3,
       excluded from sweeps), `metastore force-new-cluster`, `metastore restore`
       with safe mode + footer re-registration pass.
-- [ ] 15.8 Ops: `metastore dump|get` CLI + internal debug endpoints, `rsearch_raft_*`
+- [x] 15.8 Ops: `metastore dump|get` CLI + internal debug endpoints
+      (`/_rsearch/internal/debug/{dump,get}`), `rsearch_raft_*`
       and clock-skew metrics, `rsearch_control_leader` from Raft, `_cluster/health`
       reflects quorum/readiness/safe mode.
 - [ ] 15.9 Remove Postgres: sqlx + migrations + `metastore_pg.rs`, postgres compose
