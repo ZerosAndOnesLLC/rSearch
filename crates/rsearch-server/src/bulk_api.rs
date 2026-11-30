@@ -974,6 +974,7 @@ async fn handle_bulk_local(
                 REFRESH_WAIT_LIMIT.as_secs()
             );
         }
+        crate::refresh_api::sync_replicas(&state).await;
     }
 
     let errors = results.iter().any(|r| {

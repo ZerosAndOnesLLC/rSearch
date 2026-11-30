@@ -17,9 +17,7 @@ must agree in the root `Cargo.toml`:
 cargo check --workspace          # clean, no warnings
 cargo test --workspace
 ./scripts/ci.sh                  # fmt + cargo deny (FIPS bans) gate
-sqlx migrate run --source crates/rsearch-metastore/migrations   # against dev PG
-RSEARCH_TEST_DATABASE_URL=$DATABASE_URL cargo test --workspace -- --include-ignored  # Postgres-backed tests
-./tests/cluster/run-document-mode-test.sh    # document mode, single fs-backed node (Postgres only)
+./tests/cluster/run-document-mode-test.sh    # document mode, single fs-backed node
 ./tests/cluster/run-cluster-test.sh          # S3/MinIO topology
 ./tests/cluster/run-replicated-test.sh       # replicated backend, process-level
 ./tests/cluster/run-ha-compose-test.sh       # replicated backend, containers
@@ -51,9 +49,10 @@ cargo publish -p rsearch-search
 cargo publish -p rsearch-server      # installs the `rsearch` binary
 ```
 
-Postgres migrations are embedded in `rsearch-metastore` (its
-`migrations/` directory ships in the package and runs at startup), so a
-`cargo install rsearch-server` binary needs no migration tooling.
+The metastore is embedded (`rsearch-metastore`: openraft + redb); a
+`cargo install rsearch-server` binary needs no database or migration
+tooling. Metastore value formats are versioned inside the crate — a
+format change must ship its upgrade code and a test for it.
 
 ## After publishing
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Multi-node cluster test: 2 ingest + 2 search + 2 control nodes (one
-# binary, role flags), shared Postgres metastore + MinIO object storage.
-# Proves: cross-node visibility, searcher death, ingest death + WAL
-# replay, control-leader failover, merge, retention, GC.
+# Multi-node cluster test: 2 ingest + 2 search + 3 control nodes (one
+# binary, role flags) over MinIO object storage. The control nodes are the
+# embedded metastore's Raft voters; the rest join as learners. Proves:
+# cross-node visibility, searcher death, ingest death + WAL replay,
+# control-leader failover, merge, retention, GC.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -11,6 +12,14 @@ LOGDIR=/tmp/rsearch-cluster
 say() { echo "==> $*"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
 fail() { echo "FAIL: $*"; exit 1; }
+TOKEN=cluster-test-token
+META_TOKEN=$TOKEN
+. "$(dirname "$0")/lib-meta.sh"
+CLUSTER_ENV=(
+  RSEARCH_CLUSTER__INTERNAL_TOKEN="$TOKEN"
+  RSEARCH_CLUSTER__SEED_NODES="http://127.0.0.1:9231,http://127.0.0.1:9232,http://127.0.0.1:9233"
+  RSEARCH_CLUSTER__INITIAL_VOTERS="control-1,control-2,control-3"
+)
 
 declare -A PIDS
 cleanup() {
@@ -20,9 +29,9 @@ trap cleanup EXIT
 
 start_node() { # name port roles [extra env...]
   local name=$1 port=$2 roles=$3; shift 3
-  env "$@" \
-    DATABASE_URL="$DATABASE_URL" \
+  env "$@" "${CLUSTER_ENV[@]}" \
     RSEARCH_NODE__ID="$name" \
+    RSEARCH_NODE__ADVERTISE_ADDR="http://127.0.0.1:$port" \
     RSEARCH_NODE__DATA_DIR="$LOGDIR/$name" \
     RSEARCH_HTTP__BIND_ADDR="127.0.0.1:$port" \
     RSEARCH_STORAGE__BACKEND=s3 \
@@ -62,32 +71,29 @@ count_docs() { # port index
 }
 
 published_splits() { # index
-  docker exec rsearch-pg psql -U rsearch -tAc \
-    "SELECT count(*) FROM splits s JOIN streams st ON st.id=s.stream_id
-     WHERE st.name='$1' AND s.state='published'"
+  local sid; sid=$(meta_stream_id http://127.0.0.1:9222 "$1")
+  [ -n "$sid" ] || { echo 0; return; }
+  meta_count http://127.0.0.1:9222 splits ".value.stream_id == $sid and .value.state == \"published\""
 }
 
 # ---------- setup ----------
-set -a; source .env; set +a
-# Point the cluster at a dedicated test database (must be the one inside
-# the rsearch-pg container) when .env's DATABASE_URL is a shared dev
-# instance.
-DATABASE_URL=${RSEARCH_TEST_DATABASE_URL:-$DATABASE_URL}
+# A fresh $LOGDIR is a fresh cluster (each node's metastore replica lives
+# in its data dir); the bucket is recreated below.
 rm -rf "$LOGDIR"; mkdir -p "$LOGDIR"
 pkill -x rsearch 2>/dev/null || true; pause 0.5
-docker exec rsearch-pg psql -U rsearch -qc "DELETE FROM splits; DELETE FROM streams; DELETE FROM nodes; DELETE FROM users; DELETE FROM api_keys; DELETE FROM sessions;" >/dev/null
 docker run --rm --network host --entrypoint sh minio/mc:latest -c \
   "mc alias set m http://127.0.0.1:9000 minioadmin minioadmin >/dev/null && mc rb --force m/rsearch-cluster >/dev/null 2>&1; mc mb -p m/rsearch-cluster >/dev/null" \
   || fail "minio bucket setup"
 
-say "starting 6 nodes"
+say "starting 7 nodes"
 start_node ingest-1 9211 ingest
 start_node ingest-2 9212 ingest
 start_node search-1 9221 search
 start_node search-2 9222 search
 start_node control-1 9231 control
 start_node control-2 9232 control
-for port in 9211 9212 9221 9222 9231 9232; do
+start_node control-3 9233 control
+for port in 9211 9212 9221 9222 9231 9232 9233; do
   wait_health $port || fail "node on :$port did not become healthy"
 done
 say "all nodes healthy"
@@ -112,9 +118,11 @@ say "PASS: surviving searcher unaffected"
 # ---------- ingest death + WAL replay ----------
 say "TEST: ingest node killed with unflushed docs; WAL replays on restart"
 # Long batch window so docs sit in memory + WAL when we kill.
-env RSEARCH_INGEST__MAX_BATCH_SECS=60 \
-  DATABASE_URL="$DATABASE_URL" \
+# Balancing off: with the cluster token, _bulk batches would otherwise be
+# handed to another ingest node and nothing would be left to replay.
+env RSEARCH_INGEST__MAX_BATCH_SECS=60 RSEARCH_INGEST__BALANCE_BULK=false "${CLUSTER_ENV[@]}" \
   RSEARCH_NODE__ID=ingest-3 RSEARCH_NODE__DATA_DIR="$LOGDIR/ingest-3" \
+  RSEARCH_NODE__ADVERTISE_ADDR=http://127.0.0.1:9213 \
   RSEARCH_HTTP__BIND_ADDR=127.0.0.1:9213 \
   RSEARCH_STORAGE__BACKEND=s3 RSEARCH_STORAGE__BUCKET=rsearch-cluster \
   RSEARCH_STORAGE__ENDPOINT=http://127.0.0.1:9000 \
@@ -129,7 +137,7 @@ kill -9 "${PIDS[ingest-3]}"; unset 'PIDS[ingest-3]'   # acked but unflushed
 pause 1
 [ "$(count_docs 9222 clogs)" = "200" ] || fail "docs flushed before kill — test invalid"
 # Restart with a short window: WAL replay must recover the 50 docs.
-start_node ingest-3 9213 ingest
+start_node ingest-3 9213 ingest RSEARCH_INGEST__BALANCE_BULK=false
 wait_health 9213 || fail "ingest-3 restart unhealthy"
 for i in $(seq 1 30); do
   [ "$(count_docs 9222 clogs)" = "250" ] && break; pause 1
@@ -141,18 +149,19 @@ say "PASS: 50 acked-but-unflushed docs recovered via WAL replay"
 # ---------- leader failover ----------
 say "TEST: control leader failover"
 pause 2
-LEADER=""
-grep -q "acquired control leadership" "$LOGDIR/control-1.log" && LEADER=control-1
-grep -q "acquired control leadership" "$LOGDIR/control-2.log" && LEADER=${LEADER:-control-2}
-[ -n "$LEADER" ] || fail "no control leader elected"
-FOLLOWER=$([ "$LEADER" = control-1 ] && echo control-2 || echo control-1)
+LEADER=$(curl -s http://127.0.0.1:9222/_rsearch/cluster/metastore | jq -r '.leader // empty')
+[ -n "$LEADER" ] || fail "no metastore/control leader elected"
 say "leader is $LEADER; killing it"
 kill -9 "${PIDS[$LEADER]}"; unset "PIDS[$LEADER]"
+NEW=""
 for i in $(seq 1 30); do
-  grep -q "acquired control leadership" "$LOGDIR/$FOLLOWER.log" && break; pause 1
+  NEW=$(curl -s http://127.0.0.1:9222/_rsearch/cluster/metastore | jq -r '.leader // empty')
+  [ -n "$NEW" ] && [ "$NEW" != "$LEADER" ] && grep -q "acquired control leadership" "$LOGDIR/$NEW.log" && break
+  pause 1
 done
-grep -q "acquired control leadership" "$LOGDIR/$FOLLOWER.log" || fail "follower never took leadership"
-say "PASS: $FOLLOWER took over leadership"
+[ -n "$NEW" ] && [ "$NEW" != "$LEADER" ] || fail "no new leader after killing $LEADER"
+grep -q "acquired control leadership" "$LOGDIR/$NEW.log" || fail "$NEW leads the metastore but not the control plane"
+say "PASS: $NEW took over leadership"
 
 # ---------- merge + GC ----------
 say "TEST: merge combines small splits; GC removes the old ones"
@@ -175,7 +184,7 @@ grep -h "merge complete" "$LOGDIR"/control-*.log | head -3
 grep -qh "merge complete" "$LOGDIR"/control-*.log || fail "no merge logged by any controller"
 say "PASS: 4 small splits merged to 1 with all 100 docs intact"
 for i in $(seq 1 30); do
-  MARKED=$(docker exec rsearch-pg psql -U rsearch -tAc "SELECT count(*) FROM splits WHERE state='marked_for_delete'")
+  MARKED=$(meta_count http://127.0.0.1:9222 splits '.value.state == "marked_for_delete"')
   [ "$MARKED" = "0" ] && break; pause 1
 done
 [ "$MARKED" = "0" ] || fail "GC did not clean marked splits"
@@ -186,7 +195,9 @@ say "TEST: retention expires an entire stream"
 [ "$(bulk 9211 ret-logs 40 0)" = "false" ] || fail "bulk ret-logs errored"
 pause 4
 [ "$(count_docs 9222 ret-logs)" = "40" ] || fail "ret-logs not ingested"
-docker exec rsearch-pg psql -U rsearch -qc "UPDATE streams SET retention_hours=0 WHERE name='ret-logs'"
+curl -s -XPUT http://127.0.0.1:9222/_rsearch/streams/ret-logs/retention \
+  -H 'Content-Type: application/json' -d '{"hours":0}' | jq -e '.acknowledged' >/dev/null \
+  || fail "setting ret-logs retention"
 for i in $(seq 1 30); do
   [ "$(count_docs 9222 ret-logs)" = "0" ] && break; pause 1
 done

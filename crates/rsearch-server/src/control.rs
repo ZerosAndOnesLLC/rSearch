@@ -1,8 +1,8 @@
-//! Control plane: one node at a time (elected via a Postgres advisory
-//! lock) runs the background jobs — split merging, retention enforcement,
-//! garbage collection, and dead-node expiry. Leadership is just holding
-//! the lock connection; kill the leader and another control node takes
-//! over on its next attempt.
+//! Control plane: the metastore's Raft leader runs the background jobs —
+//! split merging, retention enforcement, garbage collection, repair, and
+//! dead-node expiry. Every control-plane write carries the leadership
+//! term (`LeadershipGuard`), so a deposed leader's in-flight work can never
+//! commit; kill the leader and the next elected one takes over.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsearch_common::config::{ControlConfig, RsearchConfig};
 use rsearch_index::{IndexMapping, MappedSchema, SplitBuilder, SplitCache, SplitReader};
-use rsearch_metastore::{Metastore, NodeRecord, SplitRecord, UnderReplicatedKey};
+use rsearch_metastore::{LeadershipGuard, Metastore, NodeRecord, SplitRecord, UnderReplicatedKey};
 use rsearch_storage::Storage;
 use tracing::{error, info, warn};
 
@@ -65,7 +65,40 @@ pub struct ControlPlane {
     /// only — fairness only needs to hold across one leader's consecutive
     /// ticks; a new leader restarts the rotation from the lowest id.
     merge_cursor: std::sync::atomic::AtomicI64,
+    /// The leadership this controller acts under (None while follower).
+    /// Every control-plane write carries it, so a deposed leader's work
+    /// can never commit.
+    guard: std::sync::Mutex<Option<LeadershipGuard>>,
+    /// Metastore backups (leader): where, how often, how many, and whether
+    /// to also copy them to the object store.
+    backup: BackupCtl,
+    /// Restore safe-mode progress (see `recovery_job`).
+    recovery: std::sync::Mutex<RecoveryState>,
 }
+
+struct BackupCtl {
+    dir: std::path::PathBuf,
+    interval: Option<Duration>,
+    keep: usize,
+    to_object_store: bool,
+    last: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+#[derive(Default)]
+struct RecoveryState {
+    since: Option<std::time::Instant>,
+    clean_passes: u32,
+    missing_checked: bool,
+}
+
+/// Safe mode lasts at least this long, so every node's startup reconcile
+/// has reported its local split files before the leader declares the
+/// re-registration complete.
+const RECOVERY_MIN: Duration = Duration::from_secs(600);
+/// Consecutive passes that found nothing new before safe mode ends.
+const RECOVERY_CLEAN_PASSES: u32 = 3;
+/// Keys re-registered per tick.
+const RECOVERY_BATCH: i64 = 1_000;
 
 #[derive(Default)]
 struct RepairScanState {
@@ -133,42 +166,66 @@ impl ControlPlane {
             compaction: std::sync::Mutex::new(CompactionState::default()),
             schema_upgrade_failed: std::sync::Mutex::new(HashMap::new()),
             merge_cursor: std::sync::atomic::AtomicI64::new(0),
+            guard: std::sync::Mutex::new(None),
+            backup: BackupCtl {
+                dir: data_dir.join("meta-backup"),
+                interval: (config.metastore.backup_interval_secs > 0)
+                    .then(|| Duration::from_secs(config.metastore.backup_interval_secs)),
+                keep: config.metastore.backup_keep,
+                to_object_store: config.storage.backend == "s3",
+                last: std::sync::Mutex::new(None),
+            },
+            recovery: std::sync::Mutex::new(RecoveryState::default()),
         })
     }
 
-    /// Run forever: contend for leadership, run jobs while leader.
+    /// Run forever: act as control leader while this node leads the
+    /// metastore's Raft group.
     pub async fn run(self) {
         loop {
-            let mut leader_conn = match self.metastore.try_acquire_leadership().await {
-                Ok(Some(conn)) => conn,
+            let guard = match self.metastore.try_acquire_leadership().await {
+                Ok(Some(guard)) => guard,
                 Ok(None) => {
                     tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
                     continue;
                 }
                 Err(e) => {
-                    warn!(error = %e, "leadership attempt failed");
+                    warn!(error = %e, "leadership check failed");
                     tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
                     continue;
                 }
             };
-            info!(node = %self.node_id, "acquired control leadership");
+            info!(node = %self.node_id, term = guard.term, "acquired control leadership");
+            *self.guard.lock().unwrap() = Some(guard);
             self.metrics.leader.store(true, std::sync::atomic::Ordering::Relaxed);
             let leader_since = std::time::Instant::now();
             loop {
                 self.tick(leader_since).await;
                 tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
-                if !Metastore::leadership_alive(&mut leader_conn).await {
-                    warn!("leadership connection lost; abdicating");
-                    // Dead connection: the lock is already freed server-side,
-                    // just drop it.
+                if !self.metastore.leadership_alive(&guard).await {
+                    warn!(term = guard.term, "metastore leadership lost; abdicating");
                     break;
                 }
             }
+            *self.guard.lock().unwrap() = None;
             self.metrics.leader.store(false, std::sync::atomic::Ordering::Relaxed);
-            // Explicitly release the advisory lock so a healthy connection
-            // doesn't keep leadership pinned in the pool (M7).
-            Metastore::release_leadership(leader_conn).await;
         }
+    }
+
+    /// The leadership the current tick runs under.
+    fn guard(&self) -> anyhow::Result<LeadershipGuard> {
+        (*self.guard.lock().unwrap()).ok_or_else(|| anyhow::anyhow!("not the control leader"))
+    }
+
+    /// Re-confirm leadership with a quorum before a destructive side
+    /// effect outside the metastore (deleting objects): a deposed leader
+    /// that has not noticed yet must not delete what the new one tracks.
+    async fn confirm_leader(&self) -> anyhow::Result<LeadershipGuard> {
+        let guard = self.guard()?;
+        if !self.metastore.leadership_alive(&guard).await {
+            anyhow::bail!("control leadership lost (term {})", guard.term);
+        }
+        Ok(guard)
     }
 
     async fn tick(&self, leader_since: std::time::Instant) {
@@ -176,6 +233,29 @@ impl ControlPlane {
         // a fresh leadership (#17); time-based jobs (retention, GC,
         // orphan sweeps, alerts) don't depend on the membership view and
         // run from the first tick.
+        if let Err(e) = self.backup_job().await {
+            error!(error = %e, "metastore backup failed");
+        }
+        // Restore safe mode: no job that deletes or retires data runs until
+        // the split files newer than the restored backup are re-registered.
+        // An unreadable flag counts as "on" — the conservative side.
+        let safe = match self.metastore.safe_mode().await {
+            Ok(on) => on,
+            Err(e) => {
+                warn!(error = %e, "reading safe mode failed; pausing destructive jobs");
+                true
+            }
+        };
+        if safe {
+            if let Err(e) = self.recovery_job().await {
+                error!(error = %e, "safe-mode recovery pass failed");
+            }
+            if let Err(e) = self.alert_job().await {
+                error!(error = %e, "alert job failed");
+            }
+            return;
+        }
+        *self.recovery.lock().unwrap() = RecoveryState::default();
         let settled = leader_since.elapsed().as_secs() >= LEADERSHIP_GRACE_SECS;
         if !settled {
             info!(
@@ -219,7 +299,7 @@ impl ControlPlane {
         if let Err(e) = self.metastore.purge_expired_scrolls().await {
             error!(error = %e, "scroll expiry sweep failed");
         }
-        if let Err(e) = self.metastore.expire_dead_nodes(3600.0).await {
+        if let Err(e) = async { self.metastore.expire_dead_nodes(&self.guard()?, 3600.0).await.map_err(anyhow::Error::from) }.await {
             error!(error = %e, "node expiry failed");
         }
         if settled && let Err(e) = self.repair_job().await {
@@ -581,6 +661,7 @@ impl ControlPlane {
             // an undrained node can't later serve cluster-deleted
             // objects from leftovers. Fall back to just the row if
             // the node is unreachable.
+            self.confirm_leader().await?;
             let deleted = match node.address.as_deref() {
                 Some(addr) => ctl.client.delete(addr, key).await.is_ok(),
                 None => false,
@@ -746,7 +827,7 @@ impl ControlPlane {
         let old_ids: Vec<String> = sources.iter().map(|s| s.split_id.clone()).collect();
         if builder.doc_count() == 0 {
             // Everything was tombstoned: no replacement split to publish.
-            self.metastore.mark_splits_for_delete(&old_ids).await?;
+            self.metastore.mark_splits_for_delete(&self.guard()?, &old_ids).await?;
             self.metrics
                 .compacted_docs
                 .fetch_add(skipped_total, std::sync::atomic::Ordering::Relaxed);
@@ -779,7 +860,7 @@ impl ControlPlane {
             })
             .await?;
         self.metastore
-            .swap_splits(&old_ids, &packaged.meta.split_id)
+            .swap_splits(&self.guard()?, &old_ids, &packaged.meta.split_id)
             .await?;
         if skipped_total > 0 {
             self.metrics
@@ -895,7 +976,7 @@ impl ControlPlane {
             .await??;
             if hidden == 0 {
                 self.metastore
-                    .mark_tombstones_applied(&split.split_id, applied_through)
+                    .mark_tombstones_applied(&self.guard()?, &split.split_id, applied_through)
                     .await?;
                 return Ok(());
             }
@@ -995,7 +1076,7 @@ impl ControlPlane {
         const BATCH: i64 = 10_000;
         let purged = self
             .metastore
-            .purge_tombstones(self.config.tombstone_purge_grace_secs, BATCH)
+            .purge_tombstones(&self.guard()?, self.config.tombstone_purge_grace_secs, BATCH)
             .await?;
         if purged > 0 {
             self.metrics
@@ -1018,7 +1099,7 @@ impl ControlPlane {
             return Ok(());
         }
         let ids: Vec<String> = stale.iter().map(|s| s.split_id.clone()).collect();
-        let marked = self.metastore.mark_splits_for_delete(&ids).await?;
+        let marked = self.metastore.mark_splits_for_delete(&self.guard()?, &ids).await?;
         info!(marked, "swept orphaned staged splits for deletion");
         Ok(())
     }
@@ -1037,7 +1118,7 @@ impl ControlPlane {
                 break;
             }
             let finished = (expired.len() as i64) < BATCH;
-            let marked = self.metastore.mark_splits_for_delete(&expired).await?;
+            let marked = self.metastore.mark_splits_for_delete(&self.guard()?, &expired).await?;
             info!(marked, "retention: expired splits marked for delete");
             if finished {
                 break;
@@ -1074,6 +1155,7 @@ impl ControlPlane {
             .stray_object_keys(self.config.staged_orphan_secs, 50)
             .await?;
         for key in strays {
+            self.confirm_leader().await?;
             match self.storage.delete(&key).await {
                 Ok(()) => {
                     self.metrics
@@ -1153,15 +1235,182 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Leader: every `metastore.backup_interval_secs`, write a consistent
+    /// metastore backup to `<data_dir>/meta-backup`, push it to every other
+    /// voter, and (s3 backend) copy it under `_meta-backup/` in the bucket
+    /// — a prefix nothing else lists or deletes. Backups live outside the
+    /// placement-tracked object space on purpose: the stray and reconcile
+    /// sweeps would otherwise delete them.
+    async fn backup_job(&self) -> anyhow::Result<()> {
+        let Some(interval) = self.backup.interval else {
+            return Ok(());
+        };
+        {
+            let mut last = self.backup.last.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < interval) {
+                return Ok(());
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let path = self
+            .metastore
+            .export_backup(&self.backup.dir, self.backup.keep)
+            .await?;
+        let failed = self.metastore.push_backup_to_voters(&path).await?;
+        if !failed.is_empty() {
+            warn!(voters = ?failed, "metastore backup not stored on every voter");
+        }
+        if self.backup.to_object_store {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.storage.put_file(&format!("_meta-backup/{name}"), &path).await?;
+        }
+        info!(backup = %path.display(), "metastore backup written");
+        Ok(())
+    }
+
+    /// Safe-mode recovery after `rsearch metastore restore`: register
+    /// split files the restored state does not know (written after the
+    /// backup), and retire split rows whose object is gone (GC'd after the
+    /// backup). Ends safe mode once several passes in a row find nothing
+    /// new, no sooner than [`RECOVERY_MIN`].
+    async fn recovery_job(&self) -> anyhow::Result<()> {
+        let check_missing = {
+            let mut st = self.recovery.lock().unwrap();
+            st.since.get_or_insert_with(std::time::Instant::now);
+            !st.missing_checked
+        };
+        let mut changed = 0u64;
+        if check_missing {
+            changed += self.retire_missing_splits().await?;
+            self.recovery.lock().unwrap().missing_checked = true;
+        }
+        let candidates: Vec<String> = if self.replication.is_some() {
+            // Nodes' safe-mode reconcile records their unknown local files,
+            // which then show up as placement rows without a split row.
+            self.metastore.stray_object_keys(0.0, RECOVERY_BATCH).await?
+        } else {
+            let mut unknown = Vec::new();
+            for key in self.storage.list("streams/").await? {
+                if key.ends_with(".split") && !self.metastore.object_known(&key).await? {
+                    unknown.push(key);
+                }
+            }
+            unknown
+        };
+        let mut failed = 0u64;
+        for key in candidates.iter().filter(|k| k.starts_with("streams/") && k.ends_with(".split")) {
+            match self.reregister_split(key).await {
+                Ok(()) => changed += 1,
+                Err(e) => {
+                    failed += 1;
+                    warn!(key, error = %e, "recovery: re-registering split failed");
+                }
+            }
+        }
+        let done = {
+            let mut st = self.recovery.lock().unwrap();
+            if changed == 0 && failed == 0 {
+                st.clean_passes += 1;
+            } else {
+                st.clean_passes = 0;
+            }
+            st.clean_passes >= RECOVERY_CLEAN_PASSES
+                && st.since.is_some_and(|s| s.elapsed() >= RECOVERY_MIN)
+        };
+        if changed > 0 {
+            info!(changed, "recovery: metastore reconciled with stored splits");
+        }
+        if done {
+            self.metastore.set_safe_mode(false).await?;
+            info!("recovery complete: leaving safe mode, destructive jobs resume");
+        }
+        Ok(())
+    }
+
+    /// Register one split file from its self-describing footer.
+    async fn reregister_split(&self, key: &str) -> anyhow::Result<()> {
+        let size = self.storage.size(key).await?;
+        let tail_len = rsearch_index::FOOTER_TAIL_LEN;
+        anyhow::ensure!(size >= tail_len, "object too small to be a split");
+        let tail = self.storage.get_range(key, size - tail_len..size).await?;
+        let meta_len = rsearch_index::parse_footer_tail(&tail)?;
+        anyhow::ensure!(size >= tail_len + meta_len, "split footer longer than the object");
+        let meta = self
+            .storage
+            .get_range(key, size - tail_len - meta_len..size - tail_len)
+            .await?;
+        let split = rsearch_index::parse_meta(&meta)?.split;
+        let stream = self.metastore.ensure_stream(&split.stream).await?;
+        // A stream the backup did not have yet gets the mapping its data
+        // was built with.
+        if stream.mapping == serde_json::json!({}) && split.mapping.is_object() {
+            let _ = self
+                .metastore
+                .update_stream_mapping_if(&split.stream, &serde_json::json!({}), &split.mapping)
+                .await;
+        }
+        self.metastore
+            .stage_and_publish_split(&rsearch_metastore::NewSplit {
+                split_id: &split.split_id,
+                stream_id: stream.id,
+                storage_key: key,
+                doc_count: split.doc_count as i64,
+                size_bytes: size as i64,
+                time_start_millis: split.time_start_millis,
+                time_end_millis: split.time_end_millis,
+                footer_len: meta_len as i64,
+                created_by: None,
+                seq_min: split.seq_min,
+                seq_max: split.seq_max,
+                // Unknown: re-apply every tombstone.
+                tombstone_seq_applied: 0,
+                schema_version: split.schema_version as i32,
+                dynamic_fields: split
+                    .dynamic_fields
+                    .as_ref()
+                    .map(|f| serde_json::to_value(f).unwrap_or(serde_json::Value::Null)),
+            })
+            .await?;
+        info!(key, split_id = %split.split_id, "recovery: split re-registered");
+        Ok(())
+    }
+
+    /// Mark published splits whose object no longer exists for delete
+    /// (once per safe-mode session).
+    async fn retire_missing_splits(&self) -> anyhow::Result<u64> {
+        let guard = self.guard()?;
+        let mut retired = 0u64;
+        for stream in self.metastore.list_streams().await? {
+            let splits = self
+                .metastore
+                .splits_for_query(stream.id, None, None, i64::MAX)
+                .await?;
+            let mut missing = Vec::new();
+            for split in splits {
+                if !self.storage.exists(&split.storage_key).await? {
+                    missing.push(split.split_id);
+                }
+            }
+            if !missing.is_empty() {
+                retired += self.metastore.mark_splits_for_delete(&guard, &missing).await?;
+                warn!(stream = %stream.name, count = missing.len(), "recovery: retired splits whose objects are gone");
+            }
+        }
+        Ok(retired)
+    }
+
     async fn gc_job(&self) -> anyhow::Result<()> {
         let candidates = self
             .metastore
             .gc_candidates(self.config.gc_grace_secs, 50)
             .await?;
         for split in candidates {
+            let guard = self.confirm_leader().await?;
             match self.storage.delete(&split.storage_key).await {
                 Ok(()) => {
-                    self.metastore.delete_split_row(&split.split_id).await?;
+                    self.metastore
+                        .delete_split_rows(&guard, std::slice::from_ref(&split.split_id))
+                        .await?;
                     info!(split_id = %split.split_id, "gc: split deleted");
                 }
                 Err(e) => warn!(split_id = %split.split_id, error = %e, "gc: delete failed"),

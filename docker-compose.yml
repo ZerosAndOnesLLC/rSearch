@@ -1,45 +1,36 @@
-# Reference cluster topology: 2 ingest + 2 search + 1 control node over
-# Postgres (metastore) and MinIO (object storage). The same binary runs
-# every role. Point shippers at the ingest nodes and dashboards at the
-# search nodes (or put a load balancer in front of each pair).
+# Reference cluster topology: 3 control + 2 ingest + 2 search nodes over
+# MinIO (object storage). The same binary runs every role. The metastore
+# is embedded: the three control nodes are its Raft voters (any one may
+# fail), every other node keeps a replica as a learner. There is no
+# database to run. Point shippers at the ingest nodes and dashboards at
+# the search nodes (or put a load balancer in front of each pair).
+#
+# Every node needs its own persistent volume: it holds the node's
+# metastore replica (data_dir/meta) and its id. Replace the internal token
+# before real use (`openssl rand -hex 32`).
 #
 # The equivalent kill-a-node test suite runs in
 # tests/cluster/run-cluster-test.sh.
 
 x-rsearch-env: &rsearch-env
-  DATABASE_URL: postgres://rsearch:rsearch@postgres:5432/rsearch
   RSEARCH_STORAGE__BACKEND: s3
   RSEARCH_STORAGE__BUCKET: rsearch
   RSEARCH_STORAGE__ENDPOINT: http://minio:9000
   RSEARCH_STORAGE__FORCE_PATH_STYLE: "true"
   RSEARCH_STORAGE__ACCESS_KEY_ID: minioadmin
   RSEARCH_STORAGE__SECRET_ACCESS_KEY: minioadmin
+  RSEARCH_CLUSTER__INTERNAL_TOKEN: change-me-openssl-rand-hex-32
+  RSEARCH_CLUSTER__SEED_NODES: http://control-1:9200,http://control-2:9200,http://control-3:9200
+  RSEARCH_CLUSTER__INITIAL_VOTERS: control-1,control-2,control-3
 
 x-rsearch-node: &rsearch-node
   build: .
   depends_on:
-    postgres:
-      condition: service_healthy
     minio-setup:
       condition: service_completed_successfully
   restart: unless-stopped
 
 services:
-  postgres:
-    image: postgres:17-alpine
-    # Same policy as the nodes: without it a docker-daemon restart (host
-    # reboot) leaves the metastore down while every node crash-loops (#14).
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: rsearch
-      POSTGRES_PASSWORD: rsearch
-      POSTGRES_DB: rsearch
-    volumes: [pg-data:/var/lib/postgresql/data]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rsearch"]
-      interval: 2s
-      retries: 30
-
   minio:
     image: minio/minio:latest
     restart: unless-stopped
@@ -56,12 +47,40 @@ services:
       sh -c "until mc alias set m http://minio:9000 minioadmin minioadmin; do sleep 1; done
       && mc mb -p m/rsearch"
 
+  control-1:
+    <<: *rsearch-node
+    command: ["--roles", "control"]
+    environment:
+      <<: *rsearch-env
+      RSEARCH_NODE__ID: control-1
+      RSEARCH_NODE__ADVERTISE_ADDR: http://control-1:9200
+    volumes: [control1-data:/var/lib/rsearch]
+
+  control-2:
+    <<: *rsearch-node
+    command: ["--roles", "control"]
+    environment:
+      <<: *rsearch-env
+      RSEARCH_NODE__ID: control-2
+      RSEARCH_NODE__ADVERTISE_ADDR: http://control-2:9200
+    volumes: [control2-data:/var/lib/rsearch]
+
+  control-3:
+    <<: *rsearch-node
+    command: ["--roles", "control"]
+    environment:
+      <<: *rsearch-env
+      RSEARCH_NODE__ID: control-3
+      RSEARCH_NODE__ADVERTISE_ADDR: http://control-3:9200
+    volumes: [control3-data:/var/lib/rsearch]
+
   ingest-1:
     <<: *rsearch-node
     command: ["--roles", "ingest"]
     environment:
       <<: *rsearch-env
       RSEARCH_NODE__ID: ingest-1
+      RSEARCH_NODE__ADVERTISE_ADDR: http://ingest-1:9200
     ports: ["9211:9200"]
     volumes: [ingest1-data:/var/lib/rsearch]
 
@@ -71,6 +90,7 @@ services:
     environment:
       <<: *rsearch-env
       RSEARCH_NODE__ID: ingest-2
+      RSEARCH_NODE__ADVERTISE_ADDR: http://ingest-2:9200
     ports: ["9212:9200"]
     volumes: [ingest2-data:/var/lib/rsearch]
 
@@ -80,7 +100,9 @@ services:
     environment:
       <<: *rsearch-env
       RSEARCH_NODE__ID: search-1
+      RSEARCH_NODE__ADVERTISE_ADDR: http://search-1:9200
     ports: ["9221:9200"]
+    volumes: [search1-data:/var/lib/rsearch]
 
   search-2:
     <<: *rsearch-node
@@ -88,17 +110,16 @@ services:
     environment:
       <<: *rsearch-env
       RSEARCH_NODE__ID: search-2
+      RSEARCH_NODE__ADVERTISE_ADDR: http://search-2:9200
     ports: ["9222:9200"]
-
-  control:
-    <<: *rsearch-node
-    command: ["--roles", "control"]
-    environment:
-      <<: *rsearch-env
-      RSEARCH_NODE__ID: control-1
+    volumes: [search2-data:/var/lib/rsearch]
 
 volumes:
-  pg-data:
   minio-data:
+  control1-data:
+  control2-data:
+  control3-data:
   ingest1-data:
   ingest2-data:
+  search1-data:
+  search2-data:

@@ -50,6 +50,7 @@ http-body-util = "0.1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "aws-lc-rs", "webpki-roots", "tls12"] }
 url = "2"
 futures = "0.3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 lru = "0.19"
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
@@ -60,7 +61,8 @@ aws-config = { version = "1", default-features = false, features = ["behavior-ve
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc-fips"] }
 uuid = { version = "1", features = ["v4"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "migrate", "json", "derive", "macros"] }
+openraft = { version = "=0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+redb = "5"
 
 [profile.release]
 lto = "thin"

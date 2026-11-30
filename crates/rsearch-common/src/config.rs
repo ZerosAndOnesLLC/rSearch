@@ -15,7 +15,7 @@ pub struct RsearchConfig {
     pub http: HttpConfig,
     /// Object storage backend (fs, s3, or replicated) settings.
     pub storage: StorageConfig,
-    /// Postgres metastore connection settings.
+    /// Embedded metastore tuning.
     pub metastore: MetastoreConfig,
     /// Ingest batching, queue, and WAL settings.
     pub ingest: IngestConfig,
@@ -25,7 +25,7 @@ pub struct RsearchConfig {
     pub control: ControlConfig,
     /// Syslog/GELF input listener settings.
     pub inputs: InputsConfig,
-    /// Node-to-node settings for the replicated storage backend.
+    /// Node-to-node settings and metastore cluster membership.
     pub cluster: ClusterConfig,
 }
 
@@ -45,18 +45,38 @@ impl Default for RsearchConfig {
     }
 }
 
-/// Node-to-node settings for the replicated storage backend.
+/// Node-to-node settings: internal auth/TLS and metastore cluster
+/// membership.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClusterConfig {
-    /// Shared bearer token authenticating internal peer requests
-    /// (object transfer/replication). Required when the replicated
-    /// storage backend is enabled; compared in constant time.
+    /// Shared bearer token authenticating internal peer requests (Raft,
+    /// metastore forwarding, object transfer). Required on every
+    /// multi-node cluster; compared in constant time.
     pub internal_token: String,
     /// PEM bundle for a private cluster CA trusted for peer TLS. Empty
     /// uses the public webpki roots — set this when node certificates
     /// are signed by an internal CA.
     pub peer_ca_file: String,
+    /// Advertised addresses of existing cluster members. An empty node
+    /// joins through them (and initial voters find each other with them).
+    /// Env: comma-separated.
+    pub seed_nodes: Vec<String>,
+    /// Node ids that form a brand-new cluster as its first Raft voters
+    /// (1, 3 or 5 control-role nodes). Read only by a node with no
+    /// metastore state yet; like OpenSearch's
+    /// `cluster.initial_cluster_manager_nodes`. Env: comma-separated.
+    pub initial_voters: Vec<String>,
+    /// Form a single-node cluster on an empty node (dev / single box).
+    /// Never set this on a node meant to join an existing cluster.
+    pub bootstrap_single_node: bool,
+}
+
+impl ClusterConfig {
+    /// Whether this configuration describes more than one node.
+    pub fn is_multi_node(&self) -> bool {
+        !self.bootstrap_single_node || !self.seed_nodes.is_empty()
+    }
 }
 
 /// Built-in log input listeners (syslog and GELF).
@@ -202,6 +222,11 @@ pub struct ControlConfig {
     /// the age covers documents still buffered on an ingest node whose
     /// split has not been cut yet.
     pub tombstone_purge_grace_secs: f64,
+    /// The reconcile verify (replicated backend, every node) checks only
+    /// placement rows at least this old against local disk. Rows are
+    /// written strictly after their file, so this is defense in depth;
+    /// tests shorten it. Default 3600.
+    pub reconcile_verify_min_age_secs: f64,
 }
 
 impl Default for ControlConfig {
@@ -223,6 +248,7 @@ impl Default for ControlConfig {
             schema_upgrade_splits_per_tick: 2,
             dynamic_fields_backfill_splits_per_tick: 20,
             tombstone_purge_grace_secs: 3_600.0,
+            reconcile_verify_min_age_secs: 3_600.0,
         }
     }
 }
@@ -390,21 +416,46 @@ impl StorageConfig {
     }
 }
 
-/// Postgres metastore connection settings.
+/// Embedded Raft metastore tuning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetastoreConfig {
-    /// Postgres connection URL; empty means read DATABASE_URL.
-    pub database_url: String,
-    /// Connection pool size. Default 10.
-    pub max_connections: u32,
+    /// Raft heartbeat interval, ms. Default 250.
+    pub heartbeat_ms: u64,
+    /// Raft election timeout lower bound, ms (upper bound is 2x). Must
+    /// exceed several heartbeats and the worst normal network RTT.
+    /// Default 1000.
+    pub election_timeout_ms: u64,
+    /// Log entries between automatic state snapshots (which also bound
+    /// the retained log). Default 10000.
+    pub snapshot_every_logs: u64,
+    /// Upper bound for one metastore write, including forwarding to the
+    /// leader and waiting out a leader change, seconds. Default 30.
+    pub write_timeout_secs: u64,
+    /// Upper bound for a linearizable-read barrier, seconds. Default 10.
+    pub read_index_timeout_secs: u64,
+    /// Seconds between metastore backups written by the leader
+    /// (`<data_dir>/meta-backup` on every voter); 0 disables. The
+    /// recovery point of a full restore. Default 900.
+    pub backup_interval_secs: u64,
+    /// Backups kept per voter. Default 4.
+    pub backup_keep: usize,
+    /// How long `_refresh` (and `?refresh=`) waits for every live node to
+    /// apply the latest metastore state, ms. Default 5000.
+    pub refresh_wait_timeout_ms: u64,
 }
 
 impl Default for MetastoreConfig {
     fn default() -> Self {
         Self {
-            database_url: String::new(),
-            max_connections: 10,
+            heartbeat_ms: 250,
+            election_timeout_ms: 1_000,
+            snapshot_every_logs: 10_000,
+            write_timeout_secs: 30,
+            read_index_timeout_secs: 10,
+            backup_interval_secs: 900,
+            backup_keep: 4,
+            refresh_wait_timeout_ms: 5_000,
         }
     }
 }
@@ -550,6 +601,9 @@ impl RsearchConfig {
                 .prefix_separator("_")
                 .separator("__")
                 .try_parsing(true)
+                .list_separator(",")
+                .with_list_parse_key("cluster.seed_nodes")
+                .with_list_parse_key("cluster.initial_voters")
                 // Feed a pre-filtered env map so stray RSEARCH_-prefixed
                 // vars that don't target a known section (RSEARCH_TEST_*,
                 // RSEARCH_HOME, …) never reach deny_unknown_fields (M14).
@@ -563,7 +617,9 @@ impl RsearchConfig {
             .try_deserialize()
             .map_err(|e| RsearchError::Config(e.to_string()))?;
         if loaded.node.id.is_none() {
-            loaded.node.id = hostname();
+            // A node keeps the id its metastore replica was created with,
+            // so a hostname change can't turn it into a different member.
+            loaded.node.id = persisted_node_id(&loaded.node.data_dir).or_else(hostname);
         }
         Ok(loaded)
     }
@@ -611,6 +667,13 @@ fn filtered_rsearch_env() -> ::config::Map<String, String> {
         }
     }
     map
+}
+
+fn persisted_node_id(data_dir: &str) -> Option<String> {
+    std::fs::read_to_string(std::path::Path::new(data_dir).join("meta").join("node_id"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn hostname() -> Option<String> {
@@ -661,13 +724,28 @@ mod tests {
     }
 
     #[test]
+    fn cluster_lists_parse_from_env() {
+        temp_env::with_vars(
+            [
+                ("RSEARCH_CLUSTER__SEED_NODES", Some("http://a:9200,http://b:9200")),
+                ("RSEARCH_CLUSTER__INITIAL_VOTERS", Some("a,b,c")),
+            ],
+            || {
+                let cfg = RsearchConfig::load(None).unwrap();
+                assert_eq!(cfg.cluster.seed_nodes, ["http://a:9200", "http://b:9200"]);
+                assert_eq!(cfg.cluster.initial_voters, ["a", "b", "c"]);
+            },
+        );
+    }
+
+    #[test]
     fn stray_rsearch_env_var_does_not_crash_load() {
         // A prefixed var that targets no known section must be ignored,
         // not error via deny_unknown_fields (M14). temp-env serializes
         // env-mutating tests and restores the vars afterwards.
         temp_env::with_vars(
             [
-                ("RSEARCH_TEST_DATABASE_URL", Some("postgres://x")),
+                ("RSEARCH_TEST_SOMETHING", Some("x")),
                 ("RSEARCH_HOME", Some("/tmp")),
             ],
             || {

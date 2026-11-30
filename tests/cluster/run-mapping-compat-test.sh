@@ -3,8 +3,8 @@
 # declared multi-fields, keyword normalizers, `case_insensitive` on
 # `term`, the full `strict_date_optional_time` grammar, malformed values
 # failing a document-mode write, the log-mode `_id` guard and
-# `action.auto_create_index`. One all-roles node on the fs backend +
-# Postgres. Every expected shape below was taken from a real OpenSearch
+# `action.auto_create_index`. One all-roles node on the fs backend.
+# Every expected shape below was taken from a real OpenSearch
 # 3.8.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -16,18 +16,17 @@ U="http://127.0.0.1:$PORT"
 say() { echo "==> $*"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
 fail() { echo "FAIL: $*"; exit 1; }
+META_TOKEN=single-node-test-token
 
 PID=""
 cleanup() { [ -n "$PID" ] && kill -9 "$PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
-set -a; source .env; set +a
-DATABASE_URL=${RSEARCH_TEST_DATABASE_URL:-$DATABASE_URL}
 rm -rf "$LOGDIR"; mkdir -p "$LOGDIR"
-psql "$DATABASE_URL" -qc "DELETE FROM streams; DELETE FROM nodes; DELETE FROM users; DELETE FROM api_keys; DELETE FROM sessions;" >/dev/null
 
 say "starting node"
-env DATABASE_URL="$DATABASE_URL" \
+env RSEARCH_CLUSTER__BOOTSTRAP_SINGLE_NODE=true \
+  RSEARCH_CLUSTER__INTERNAL_TOKEN="$META_TOKEN" \
   RSEARCH_NODE__ID=mapping-1 \
   RSEARCH_NODE__DATA_DIR="$LOGDIR/node" \
   RSEARCH_HTTP__BIND_ADDR="127.0.0.1:$PORT" \

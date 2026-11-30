@@ -9,8 +9,9 @@ cd "$(dirname "$0")/../.."
 
 BIN=./target/release/rsearch
 LOGDIR=/tmp/rsearch-replicated
-PG_CONTAINER=${PG_CONTAINER:-rsearch-pg}
 TOKEN=replicated-cluster-test-token
+META_TOKEN=$TOKEN
+. "$(dirname "$0")/lib-meta.sh"
 say() { echo "==> $*"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
 fail() { echo "FAIL: $*"; exit 1; }
@@ -21,12 +22,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-psql_t() { docker exec "$PG_CONTAINER" psql -U rsearch -tAc "$1"; }
-
 start_node() { # name port
   local name=$1 port=$2
   env \
-    DATABASE_URL="$DATABASE_URL" \
     RSEARCH_NODE__ID="$name" \
     RSEARCH_NODE__DATA_DIR="$LOGDIR/$name" \
     RSEARCH_NODE__ADVERTISE_ADDR="http://127.0.0.1:$port" \
@@ -35,6 +33,9 @@ start_node() { # name port
     RSEARCH_STORAGE__ROOT="$LOGDIR/$name/objects" \
     RSEARCH_STORAGE__REPLICATION_FACTOR=2 \
     RSEARCH_CLUSTER__INTERNAL_TOKEN="$TOKEN" \
+    RSEARCH_CLUSTER__SEED_NODES="http://127.0.0.1:9311,http://127.0.0.1:9312,http://127.0.0.1:9313" \
+    RSEARCH_CLUSTER__INITIAL_VOTERS="node-1,node-2,node-3" \
+    RSEARCH_CONTROL__RECONCILE_VERIFY_MIN_AGE_SECS=1 \
     RSEARCH_INGEST__MAX_BATCH_SECS=1 \
     RSEARCH_CONTROL__MERGE_MIN_MB=0 \
     RSEARCH_CONTROL__INTERVAL_SECS=3 \
@@ -67,30 +68,28 @@ count_docs() { # port index
     -H 'Content-Type: application/json' -d '{"size":0}' | jq -r '.hits.total.value // 0'
 }
 
-# Keys of published splits with fewer than $2 copies among nodes $3 (SQL
-# id list, e.g. "'node-2','node-3'").
-under_held() {
-  psql_t "SELECT count(*) FROM (
-            SELECT s.storage_key
-            FROM splits s
-            LEFT JOIN object_locations ol
-              ON ol.storage_key = s.storage_key AND ol.node_id IN ($3)
-            WHERE s.state = 'published'
-            GROUP BY s.storage_key
-            HAVING count(ol.node_id) < $2
-          ) u"
+# Published splits with fewer than $2 copies among nodes $3.. (read from
+# a live node's metastore replica).
+under_held() { # _index_ignored factor node...
+  local factor=$2; shift 2
+  local base
+  for port in 9311 9312 9313 9314; do
+    curl -sf "http://127.0.0.1:$port/health" >/dev/null && { base="http://127.0.0.1:$port"; break; }
+  done
+  meta_under_held "$base" "$factor" "$@"
+}
+
+any_node() { # first live node's base URL
+  for port in 9311 9312 9313 9314; do
+    curl -sf "http://127.0.0.1:$port/health" >/dev/null && { echo "http://127.0.0.1:$port"; return; }
+  done
 }
 
 # ---------- setup ----------
-set -a; source .env; set +a
-# Point the cluster at a dedicated test database (must be the one inside
-# $PG_CONTAINER) when .env's DATABASE_URL is a shared dev instance.
-DATABASE_URL=${RSEARCH_TEST_DATABASE_URL:-$DATABASE_URL}
+# A fresh $LOGDIR is a fresh cluster: each node's metastore replica lives
+# in its data dir.
 rm -rf "$LOGDIR"; mkdir -p "$LOGDIR"
 pkill -x rsearch 2>/dev/null || true; pause 0.5
-docker exec "$PG_CONTAINER" psql -U rsearch -qc \
-  "DELETE FROM object_locations; DELETE FROM splits; DELETE FROM streams; DELETE FROM nodes;
-   DELETE FROM users; DELETE FROM api_keys; DELETE FROM sessions;" >/dev/null
 
 say "starting 3 replicated all-role nodes"
 start_node node-1 9311
@@ -114,7 +113,7 @@ say "PASS: all three nodes see all 200 docs"
 
 # ---------- placement at factor ----------
 say "TEST: every published split has 2 recorded copies"
-UNDER=$(under_held rlogs 2 "'node-1','node-2','node-3'")
+UNDER=$(under_held rlogs 2 node-1 node-2 node-3)
 [ "$UNDER" = "0" ] || fail "$UNDER published splits below replication factor"
 say "PASS: placement at factor 2"
 
@@ -149,7 +148,7 @@ say "PASS: search unaffected by holder death"
 say "TEST: repair restores factor 2 on the survivors"
 # repair_stale_secs=10: node-1 goes stale, then the leader re-replicates.
 for i in $(seq 1 45); do
-  UNDER=$(under_held rlogs 2 "'node-2','node-3'")
+  UNDER=$(under_held rlogs 2 node-2 node-3)
   [ "$UNDER" = "0" ] && break; pause 1
 done
 [ "$UNDER" = "0" ] || fail "repair left $UNDER splits under-held on survivors"
@@ -159,20 +158,17 @@ say "PASS: all splits back at factor 2 on live nodes"
 
 # ---------- phantom placement rows (#44) ----------
 say "TEST: placement row for a file lost from a node's volume is removed and repaired"
-PHANTOM_KEY=$(psql_t "SELECT storage_key FROM object_locations WHERE node_id='node-3' LIMIT 1")
+PHANTOM_KEY=$(meta_locations "$(any_node)" | awk -F'\t' '$1=="node-3" {print $2; exit}')
 [ -n "$PHANTOM_KEY" ] || fail "no placement row on node-3 to test with"
 # Simulate a replaced data volume: delete the file behind the cluster's
 # back and restart the node — the startup reconcile verify must drop the
-# now-phantom row. Rows younger than the verify age floor are skipped,
-# so backdate them (this cluster is seconds old).
+# now-phantom row (the nodes run with a 1s verify age floor).
 kill -9 "${PIDS[node-3]}"
 rm "$LOGDIR/node-3/objects/$PHANTOM_KEY" || fail "could not delete $PHANTOM_KEY from node-3"
-docker exec "$PG_CONTAINER" psql -U rsearch -qc \
-  "UPDATE object_locations SET created_at = created_at - interval '2 hours' WHERE node_id='node-3'" >/dev/null
 start_node node-3 9313
 wait_health 9313 || fail "node-3 did not come back"
 for i in $(seq 1 60); do
-  ROWS=$(psql_t "SELECT count(*) FROM object_locations WHERE node_id='node-3' AND storage_key='$PHANTOM_KEY'")
+  ROWS=$(meta_locations "$(any_node)" | awk -F'\t' -v k="$PHANTOM_KEY" '$1=="node-3" && $2==k' | wc -l | tr -d ' ')
   [ "$ROWS" = "0" ] && break; pause 1
 done
 [ "$ROWS" = "0" ] || fail "phantom placement row for $PHANTOM_KEY survived reconcile"
@@ -190,12 +186,12 @@ wait_health 9313 || fail "node-3 did not come back from bounce"
 # the row only after the file rename, so a file-based break could race
 # the under_held check below. Row implies file (file lands first).
 for i in $(seq 1 60); do
-  ROWS=$(psql_t "SELECT count(*) FROM object_locations WHERE node_id='node-3' AND storage_key='$PHANTOM_KEY'")
+  ROWS=$(meta_locations "$(any_node)" | awk -F'\t' -v k="$PHANTOM_KEY" '$1=="node-3" && $2==k' | wc -l | tr -d ' ')
   [ "$ROWS" = "1" ] && break; pause 1
 done
 [ "$ROWS" = "1" ] || fail "repair did not restore the lost copy to node-3"
 [ -f "$LOGDIR/node-3/objects/$PHANTOM_KEY" ] || fail "placement row restored but file missing on node-3"
-UNDER=$(under_held rlogs 2 "'node-2','node-3'")
+UNDER=$(under_held rlogs 2 node-2 node-3)
 [ "$UNDER" = "0" ] || fail "$UNDER splits under-held after phantom repair"
 [ "$(count_docs 9313 rlogs)" = "200" ] || fail "docs lost after phantom repair"
 say "PASS: phantom placement row dropped and real copy restored"
@@ -214,11 +210,11 @@ pause 4
 curl -s -XPOST http://127.0.0.1:9313/_rsearch/nodes/node-2/drain | jq -e '.acknowledged' >/dev/null \
   || fail "drain request not acknowledged"
 for i in $(seq 1 45); do
-  LEFT=$(psql_t "SELECT count(*) FROM object_locations WHERE node_id='node-2'")
+  LEFT=$(meta_locations "$(any_node)" | awk -F'\t' '$1=="node-2"' | wc -l | tr -d ' ')
   [ "$LEFT" = "0" ] && break; pause 1
 done
 [ "$LEFT" = "0" ] || fail "drain left $LEFT placement rows on node-2"
-UNDER=$(under_held all 2 "'node-3','node-4'")
+UNDER=$(under_held all 2 node-3 node-4)
 [ "$UNDER" = "0" ] || fail "$UNDER splits under-held on remaining nodes after drain"
 [ "$(count_docs 9314 rlogs)" = "200" ] || fail "rlogs lost after drain"
 [ "$(count_docs 9313 drain-logs)" = "40" ] || fail "drain-logs lost after drain"
@@ -243,10 +239,11 @@ say "TEST: retention expiry fans the delete out and clears placement"
 [ "$(bulk 9313 rep-ret 40 0)" = "false" ] || fail "bulk rep-ret errored"
 pause 4
 [ "$(count_docs 9313 rep-ret)" = "40" ] || fail "rep-ret not ingested"
-docker exec "$PG_CONTAINER" psql -U rsearch -qc \
-  "UPDATE streams SET retention_hours=0 WHERE name='rep-ret'"
+curl -s -XPUT http://127.0.0.1:9313/_rsearch/streams/rep-ret/retention \
+  -H 'Content-Type: application/json' -d '{"hours":0}' | jq -e '.acknowledged' >/dev/null \
+  || fail "setting rep-ret retention"
 for i in $(seq 1 30); do
-  LEFT=$(psql_t "SELECT count(*) FROM object_locations WHERE storage_key LIKE 'streams/rep-ret/%'")
+  LEFT=$(meta_locations "$(any_node)" | awk -F'\t' 'index($2, "streams/rep-ret/") == 1' | wc -l | tr -d ' ')
   [ "$LEFT" = "0" ] && [ "$(count_docs 9313 rep-ret)" = "0" ] && break
   pause 1
 done

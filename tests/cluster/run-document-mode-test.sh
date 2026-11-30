@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Document-mode end-to-end test (phase 14, issue #34): one all-roles node
-# on the fs storage backend + Postgres (DATABASE_URL from .env).
+# on the fs storage backend.
 # Proves: mode at creation, index/replace/delete by _id, ES _doc routes,
 # update/create semantics, ?refresh=wait_for, log streams unaffected,
 # compaction making deletes physical, tombstone purge, and least-privilege
@@ -15,24 +15,23 @@ U="http://127.0.0.1:$PORT"
 say() { echo "==> $*"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
 fail() { echo "FAIL: $*"; exit 1; }
+# Metastore reads go through the node's debug endpoint (cluster token).
+META_TOKEN=single-node-test-token
+. "$(dirname "$0")/lib-meta.sh"
 
 PID=""
 cleanup() { [ -n "$PID" ] && kill -9 "$PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
-set -a; source .env; set +a
 # Merging is disabled (both merge knobs 0: the target is the larger of
 # the two, and no split is smaller than 0 bytes) so the compaction job,
 # not a merge, is what makes deletes physical — the assertion below
 # checks for its log line.
-# Point the node at a dedicated test database when .env's DATABASE_URL
-# is a shared dev instance (the table wipe below is destructive).
-DATABASE_URL=${RSEARCH_TEST_DATABASE_URL:-$DATABASE_URL}
 rm -rf "$LOGDIR"; mkdir -p "$LOGDIR"
-psql "$DATABASE_URL" -qc "DELETE FROM streams; DELETE FROM nodes; DELETE FROM users; DELETE FROM api_keys; DELETE FROM sessions;" >/dev/null
 
 say "starting node (document batches 1s, compaction after 5s, purge grace 5s)"
-env DATABASE_URL="$DATABASE_URL" \
+env RSEARCH_CLUSTER__BOOTSTRAP_SINGLE_NODE=true \
+  RSEARCH_CLUSTER__INTERNAL_TOKEN="$META_TOKEN" \
   RSEARCH_NODE__ID=docmode-1 \
   RSEARCH_NODE__DATA_DIR="$LOGDIR/node" \
   RSEARCH_HTTP__BIND_ADDR="127.0.0.1:$PORT" \
@@ -56,7 +55,6 @@ J='Content-Type: application/json'
 ND='Content-Type: application/x-ndjson'
 total() { curl -s -XPOST "$U/$1/_search" -H "$J" -d '{"size":0}' | jq -r '.hits.total.value'; }
 ids() { curl -s -XPOST "$U/$1/_search" -H "$J" -d '{"size":100,"_source":false}' | jq -r '[.hits.hits[]._id] | sort | join(",")'; }
-sql() { psql "$DATABASE_URL" -Atc "$1"; }
 
 say "index modes"
 curl -s -XPUT "$U/recs" -H "$J" -d '{"settings":{"index":{"mode":"document"}},"mappings":{"properties":{"title":{"type":"keyword"}}}}' | jq -e '.acknowledged' >/dev/null || fail "create document index"
@@ -123,11 +121,18 @@ curl -s -XPOST "$U/recs/_delete_by_query" -H "$J" -d '{"query":{"term":{"title":
 
 say "compaction makes deletes physical; tombstones purge"
 # Log ingest of the 'x' docs above happens on the 30s window — irrelevant here.
-before=$(sql "SELECT COALESCE(SUM(doc_count),0) FROM splits s JOIN streams st ON st.id=s.stream_id WHERE st.name='recs' AND s.state='published'")
+physical_docs() { # stream -> doc count over its published splits
+  local sid; sid=$(meta_stream_id "$U" "$1")
+  meta_dump "$U" splits | jq -s "[.[] | select(.value.stream_id == $sid and .value.state == \"published\") | .value.doc_count] | add // 0"
+}
+tombstones_left() { # stream
+  meta_get "$U" stream_stats "$(meta_stream_id "$U" "$1")" | jq '.tombstones // 0'
+}
+before=$(physical_docs recs)
 [ "$before" -gt 4 ] || fail "hidden versions still physically present before compaction ($before)"
 for i in $(seq 1 60); do
-  physical=$(sql "SELECT COALESCE(SUM(doc_count),0) FROM splits s JOIN streams st ON st.id=s.stream_id WHERE st.name='recs' AND s.state='published'")
-  left=$(sql "SELECT count(*) FROM doc_tombstones t JOIN streams st ON st.id=t.stream_id WHERE st.name='recs'")
+  physical=$(physical_docs recs)
+  left=$(tombstones_left recs)
   [ "$physical" = 4 ] && [ "$left" = 0 ] && break
   pause 1
 done

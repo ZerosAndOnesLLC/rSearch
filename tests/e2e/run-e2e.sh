@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end compatibility test: Vector and Fluent Bit ship logs into
 # rsearch unmodified; Grafana's ES datasource queries them.
-# Requires: rsearch built, Postgres up (see .env), docker.
+# Requires: rsearch built, docker.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -14,14 +14,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-set -a; source .env; set +a
 say "starting rsearch"
 pkill -x rsearch 2>/dev/null || true; pause 0.5
 rm -rf ./data
-RSEARCH_INGEST__MAX_BATCH_SECS=2 ./target/debug/rsearch >/tmp/e2e-rsearch.log 2>&1 &
+RSEARCH_CLUSTER__BOOTSTRAP_SINGLE_NODE=true RSEARCH_INGEST__MAX_BATCH_SECS=2 ./target/debug/rsearch >/tmp/e2e-rsearch.log 2>&1 &
 RSEARCH_PID=$!
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:9200/health >/dev/null && break; pause 0.25; done
-docker exec rsearch-pg psql -U rsearch -qc "DELETE FROM splits; DELETE FROM streams;" >/dev/null
 
 say "shipping with Vector (15s)"
 docker run -d --rm --name e2e-vector --add-host=host.docker.internal:host-gateway \

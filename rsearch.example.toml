@@ -51,20 +51,38 @@ secret_access_key = ""
 replication_factor = 2   # copies kept per split across storage nodes
 write_quorum = 0         # copies required to ack a write; 0 = min(2, factor)
 
-# Node-to-node settings for the replicated storage backend.
+# Node-to-node settings and metastore cluster membership. The metastore is
+# embedded (Raft across the control-role nodes, redb on every node's disk);
+# there is no external database. See docs/raft-metastore.md.
 [cluster]
-# Shared bearer token authenticating internal peer requests. Required when
-# storage.backend = "replicated"; generate with e.g. `openssl rand -hex 32`.
+# Shared bearer token authenticating internal peer requests (Raft, metastore
+# forwarding, object transfer). Required on every multi-node cluster;
+# generate with e.g. `openssl rand -hex 32`.
 internal_token = ""
 # PEM bundle for a private cluster CA (peer TLS). Empty = public webpki
 # roots; set this when node certs are signed by an internal CA.
 peer_ca_file = ""
+# Exactly one of these three describes how a node with no metastore state
+# starts. Ignored once the node has state.
+# - A single node (dev / one box): form a one-node cluster.
+bootstrap_single_node = false
+# - Forming a new HA cluster: the control-role node ids that become the
+#   first Raft voters (1, 3 or 5), plus seed_nodes so they find each other.
+initial_voters = []
+# - Joining an existing cluster (and how voters find each other): the
+#   advertised addresses of existing members.
+seed_nodes = []
 
 [metastore]
-# Empty reads the DATABASE_URL environment variable. Postgres must use
-# scram-sha-256 authentication (default since Postgres 14).
-database_url = ""
-max_connections = 10
+heartbeat_ms = 250            # Raft heartbeat
+election_timeout_ms = 1000    # Raft election timeout (lower bound; upper = 2x)
+snapshot_every_logs = 10000   # log entries between state snapshots
+write_timeout_secs = 30       # one write, incl. forwarding / leader change
+read_index_timeout_secs = 10  # one linearizable-read barrier
+backup_interval_secs = 900    # leader backup to <data_dir>/meta-backup on
+                              # every voter (and _meta-backup/ on s3); 0 = off
+backup_keep = 4               # backups kept per voter
+refresh_wait_timeout_ms = 5000  # _refresh waits for every replica to apply
 
 [ingest]
 max_batch_docs = 500000  # cut a split at this many buffered docs...

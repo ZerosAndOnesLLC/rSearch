@@ -1,30 +1,33 @@
 #![warn(missing_docs)]
-//! Postgres metastore: the cluster's coordination layer. Tracks streams,
-//! split lifecycle (staged → published → marked_for_delete), and node
-//! liveness. All cross-node state lives here or in object storage.
+//! Embedded, Raft-replicated metastore: the cluster's coordination layer.
+//! Tracks streams, split lifecycle (staged → published →
+//! marked_for_delete), node registry and liveness, object placement,
+//! auth, routing rules, alerts and scroll contexts. State is replicated
+//! with openraft across the control-role nodes and stored locally in redb
+//! on every node; no external database. See `docs/raft-metastore.md`.
 
-mod alerts;
-mod auth;
-mod control;
+mod api_auth;
+mod api_cluster;
+mod api_misc;
+mod api_nodes;
+mod api_splits;
+mod api_streams;
+mod api_tombstones;
 mod error;
-mod locations;
+mod liveness;
 mod metastore;
-mod nodes;
-mod routing;
-mod scroll;
-mod tombstones;
+pub mod offline;
+mod raft;
+mod state;
 mod types;
 
-pub use alerts::AlertRecord;
-pub use auth::{ApiKeyRecord, UserRecord};
-pub use control::CONTROL_LEADER_LOCK;
-pub use routing::RoutingRuleRecord;
-pub use scroll::ScrollRecord;
-pub use tombstones::{NewTombstone, StreamTombstoneStats, TombstoneRecord};
-
+pub use api_cluster::{ClusterStatus, MetastoreMetrics};
 pub use error::{MetastoreError, MetastoreResult};
-pub use metastore::Metastore;
+pub use metastore::{LeadershipGuard, Metastore, MetastoreOptions};
+pub use raft::network::{PeerTransport, TransportError};
+pub use raft::node::RpcFailure;
 pub use types::{
-    NewSplit, NodeRecord, SplitRecord, SplitState, StreamMode, StreamRecord, StreamStats,
-    UnderReplicatedKey,
+    AlertRecord, ApiKeyRecord, NewSplit, NewTombstone, NodeRecord, ObjectLocation,
+    RoutingRuleRecord, ScrollRecord, SplitRecord, SplitState, StreamMode, StreamRecord,
+    StreamStats, StreamTombstoneStats, TombstoneRecord, UnderReplicatedKey, UserRecord,
 };
