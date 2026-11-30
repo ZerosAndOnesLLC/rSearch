@@ -282,15 +282,15 @@ and IMDS are never touched.
 
 | Area | Endpoints |
 |------|-----------|
-| Ingest | `POST /_bulk`, `POST /{index}/_bulk` (`index`, `create`; plus `update`, `delete` on document-mode indices; `?refresh=true\|wait_for`) |
+| Ingest | `POST/PUT /_bulk`, `POST/PUT /{index}/_bulk` (`index`, `create`; plus `update`, `delete` on document-mode indices; `?refresh=true\|wait_for`) |
 | Documents | `PUT/POST/GET/HEAD/DELETE /{index}/_doc/{id}`, `POST /{index}/_doc`, `PUT/POST /{index}/_create/{id}`, `POST /{index}/_update/{id}`, `GET /{index}/_source/{id}`, `POST /{index}/_delete_by_query` (document-mode indices) |
-| Search | `POST/GET /{index}/_search` (`?scroll=` opens a scroll), `POST/GET /_search/scroll[/{id}]`, `DELETE /_search/scroll[/{id}\|/_all]`, `GET/POST /{index}/_count` (`?q=` or a `query` body), `POST /_msearch` |
-| Index admin | `PUT /{index}` (settings + mapping), `PUT /{index}/_mapping` (add fields), `GET /{index}/_mapping` (declared + dynamic fields), `DELETE /{index}` (name, list, or glob; `_all` and `*` refused), `GET/HEAD /{index}`, `GET /{index}/_settings`, `POST/GET /{index}/_refresh` and `/_refresh` (name, list, glob, or `_all`), `GET /_cat/indices` |
+| Search | `POST/GET /{index}/_search` (`?scroll=` opens a scroll), `POST/GET /_search/scroll[/{id}]`, `DELETE /_search/scroll[/{id}\|/_all]`, `GET/POST /{index}/_count` (`?q=` or a `query` body), `POST/GET /_msearch`, `POST/GET /{index}/_msearch` (default index for header lines without one) |
+| Index admin | `PUT /{index}` (settings + mapping), `PUT /{index}/_mapping` (add fields), `GET /_mapping` and `GET /{index}/_mapping` (declared + dynamic fields; name, list, glob, or `_all`), `DELETE /{index}` (name, list, or glob; `_all` and `*` refused), `GET/HEAD /{index}`, `GET /{index}/_settings`, `POST/GET /{index}/_refresh` and `/_refresh` (name, list, glob, or `_all`), `GET /_cat/indices` |
 | Cluster | `GET /`, `GET /_cluster/health`, `GET /_cat/nodes` |
 | Streams | `PUT /_rsearch/streams/{name}/retention`, routing rules under `/_rsearch/routing_rules` |
 | Alerts | `PUT/GET/DELETE /_rsearch/alerts[/{name}]` (scheduled query → webhook) |
 | Auth | `POST /_rsearch/login`, users/api_keys under `/_rsearch/` |
-| Observability | `GET /metrics` (Prometheus), `GET /_rsearch/stats` (JSON) |
+| Observability | `GET /metrics` (Prometheus; `PUT/HEAD/DELETE /metrics` still manage an index named `metrics`), `GET /_rsearch/stats` (JSON) |
 
 Query DSL subset: `match_all`, `bool`, `term`, `terms`, `ids`, `range`,
 `prefix`, `wildcard`, `exists`, `match`, `match_phrase`, `query_string`, `simple_query_string`
@@ -300,7 +300,10 @@ Elasticsearch/OpenSearch, `"and"` to require every term; `flags` is
 accepted and ignored; bare terms search the mapped text fields, unmapped
 fields by `name:term` or via `fields`). Aggregations pass
 through Tantivy's ES-compatible module (terms, date_histogram, stats,
-percentiles, cardinality, …).
+percentiles, cardinality, …); a `filter` aggregation takes any query of
+the DSL subset above. An unknown endpoint answers OpenSearch's 400 (`no
+handler found for uri`), and a wrong method its 405 with the allowed
+methods.
 
 Field semantics follow OpenSearch's dynamic mapping. An unmapped
 string is a `text` field analyzed by the **standard analyzer** (Unicode
