@@ -1,5 +1,7 @@
 # rSearch
 
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/VXCQvUSk4Q)
+
 FIPS-compliant, cluster-ready log search server written in Rust. A lightweight
 replacement for the Graylog/OpenSearch stack: single static binary, no JVM,
 no garbage collector.
@@ -581,6 +583,12 @@ window.__RSEARCH_API__ = "https://rsearch.example.com:9200"; // "" = same origin
 to point an already-built console at any cluster — no rebuild. When
 `/env.js` sets nothing, the `NEXT_PUBLIC_RSEARCH_API` build-time value
 applies (default `http://localhost:9200`).
+
+## Community
+
+Questions, ideas, or want to show what you're running rSearch on? Join the
+[Zeros and Ones Discord](https://discord.gg/VXCQvUSk4Q). Ask in the #help forum, or chat in #general.
+Bugs and feature requests go in [GitHub issues](https://github.com/ZerosAndOnesLLC/rSearch/issues).
 
 ## License
 
