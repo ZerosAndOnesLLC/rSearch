@@ -492,3 +492,88 @@ after each sub-phase. Metastore format changes are versioned value upgrades
 inside `rsearch-metastore` (no SQL migrations since Phase 15); cover each with
 a test. Update README on significant changes. Commit progress if
 context gets long.
+
+## Phase 16 — OpenSearch API parity from the API-spec conformance run
+
+Source: opensearch-api-specification test runner (f0821a9), 10 core areas
+(`_core indices search cat cluster query nodes ingest list search_pipeline`),
+rSearch vs a throwaway OpenSearch 3.8. OS passes 220/223 stories; rSearch 9
+(after PR #96). Most rSearch failures are the first request of a story hitting
+an API that does not exist. Ordered by client impact (pvitl/iWorldreg, OS
+clients, Grafana/Dashboards); one PR per sub-phase. Plugin areas (ML,
+query datasources, k-NN, security) are out of scope.
+
+Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
+- D1. `refresh` on log-mode streams. Today `?refresh=` and `_refresh` cut only
+  document-mode streams (#80 policy); log-mode docs wait up to
+  `max_batch_secs` (30s). OS clients/tests write-then-search. Options: (a)
+  cut log streams too (small splits, merged later), (b) keep the policy.
+- D2. Default index mode. `PUT /{index}` without `mode` and auto-create give a
+  log-mode index, so `PUT/POST /{index}/_doc/{id}` 400s. Options: (a) default
+  to document mode, (b) promote log→document on the first `_id` write,
+  (c) keep the policy.
+
+- [ ] 16.0 Implement D1(a) — `?refresh=`/`_refresh` cut log-mode streams too —
+      and D2(b) — the first `_id` write (`_doc/{id}`, `_create`, bulk
+      `index`/`create` with `_id`, `_update`, `delete`) promotes a log-mode
+      stream to document mode (Raft command, worker rebinds; docs already in
+      log splits stay id-less).
+- [ ] 16.1 Multi-index search: `GET/POST /_search` and `/_count` (all
+      indices), `a,b/_search`, globs matching >1 stream, `_all`; per-stream
+      fan-out merged with the existing split merge (sort/aggs/scroll/
+      search_after across streams); auth re-check per expanded stream;
+      `_index` on each hit. Prerequisite for aliases and templates.
+- [ ] 16.2 Aliases: `PUT/POST/DELETE /{index}/_alias(es)/{name}`,
+      `POST /_aliases` (add/remove/remove_index actions, `is_write_index`,
+      `filter`, `routing` accepted), `GET /_alias[/{name}]`,
+      `HEAD /_alias/{name}`, `/{index}/_alias`; aliases resolve in search,
+      count, msearch, bulk/doc writes (write index), `_cat/aliases`. Raft
+      table `aliases`.
+- [ ] 16.3 Index templates: `_index_template` (composable, priority,
+      `index_patterns`, `template.settings/mappings/aliases`, `composed_of`),
+      `_component_template`, legacy `_template`; applied on create and
+      auto-create; `_index_template/_simulate[_index]`; `_cat/templates`.
+- [ ] 16.4 Index settings + lifecycle: `PUT /{index}/_settings` (dynamic:
+      `number_of_replicas` accepted, `index.blocks.*`, `refresh_interval`,
+      retention), `_close`/`_open`, `PUT /{index}/_block/{block}`,
+      `_rollover` (needs 16.2), `_resolve/index`, data streams
+      (`_data_stream`, needs 16.3).
+- [ ] 16.5 Document APIs: `_mget` (both forms, `_source` filtering),
+      `_explain/{id}`, `_update_by_query`, `_reindex` (same-cluster, query,
+      `dest.op_type`, script-free subset), `_termvectors` (needs D2 + term
+      vectors).
+- [ ] 16.6 Search surface: point-in-time (`POST /{index}/_search/point_in_time`,
+      `DELETE /_search/point_in_time[/_all]`, `pit` in search: a pinned split
+      set, like scroll), `_validate/query`, `_field_caps`,
+      `_mapping/field/{fields}`, `_search_shards`, `_rank_eval`, `filters`
+      aggregation (many bodies → the filter-agg builder from PR #96).
+- [ ] 16.7 Templates/scripts: stored scripts (`_scripts/{id}`,
+      `_script_context`, `_script_language`), `_search/template`,
+      `_msearch/template`, `_render/template` (mustache only; no painless
+      execution).
+- [ ] 16.8 `_analyze` (standard/simple/whitespace/keyword analyzers, a
+      tokenizer + filter chain, field-based analysis).
+- [ ] 16.9 Pipelines: ingest pipelines (`_ingest/pipeline`, `_simulate`,
+      `?pipeline=` on writes; set/remove/rename/lowercase/date/grok/... subset,
+      `_ingest/processor/grok`) and search pipelines (`_search/pipeline`;
+      `filter_query`, `rename_field`, `normalization` processors subset).
+- [ ] 16.10 Cluster/node info: `_cluster/settings` (GET/PUT persistent and
+      transient, stored but mostly no-op), `_cluster/state`, `_cluster/stats`,
+      `_cluster/health/{index}`, `_cluster/allocation/explain`, `_nodes`,
+      `_nodes/{id}/info|stats|usage`, `_nodes/hot_threads` (text stub).
+- [ ] 16.11 `_cat` family (text and `?format=json`, `?v`, `?h=`): `_cat`
+      (help), `health`, `count`, `shards`, `segments`, `allocation`,
+      `cluster_manager`, `aliases`, `templates`, `thread_pool`, `plugins`,
+      `nodeattrs`, `recovery`, `repositories`, `tasks`, `fielddata`,
+      `indices/{expr}`; `_list/indices`, `_list/shards`.
+- [ ] 16.12 Index maintenance no-ops with OS shapes: `_flush`, `_forcemerge`
+      (map to a merge request), `_cache/clear`, `_refresh` already done,
+      `_stats`, `_segments`, `_recovery`, `_shard_stores`, `_upgrade`,
+      `_dangling`.
+- [ ] 16.13 Mapping types and params: `nested` (block-join or flattened
+      with query rewrite — design note first), `unsigned_long`, `xy_point` /
+      `geo_point` (+ `geo_*` queries), `term_vector` (store, enable 16.5's
+      `_termvectors`), `knn_vector` only if we take on vector search (out of
+      scope otherwise).
+- [ ] 16.14 Rerun the spec runner, then OpenSearch Benchmark, then the YAML
+      REST tests (conformance steps 2 and 3).
