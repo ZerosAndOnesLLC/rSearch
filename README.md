@@ -228,10 +228,13 @@ peer-dialable `node.advertise_addr`. A node's id is persisted in
 node a persistent data volume.
 
 **Membership.** `GET /_rsearch/cluster/metastore` shows term, leader,
-voters, learners and indexes. `POST /_rsearch/cluster/voters/{id}`
-promotes a learner, `DELETE` on the same path demotes a voter, and
-`DELETE /_rsearch/cluster/members/{id}` removes a dead node (the voter
-count must stay odd).
+voters, learners and indexes. `PUT /_rsearch/cluster/voters` with
+`{"voters": ["c1","c2","c3"]}` sets the whole voter set in one change (odd
+count) — e.g. to grow back to 3 voters or swap a dead voter for a new one.
+`POST`/`DELETE /_rsearch/cluster/voters/{id}` promote or demote one node,
+and `DELETE /_rsearch/cluster/members/{id}` removes a dead node. A node
+whose `meta/` was lost cannot rejoin while its id is still a voter:
+remove it, let it rejoin as a learner, then promote it.
 
 **Consistency.** Reads come from the local replica. Paths where a stale
 answer would be wrong — auth bootstrap, session/API-key misses, document
@@ -243,14 +246,15 @@ the flush published, so a search on any node sees it.
 `metastore.backup_interval_secs` (default 15 min) to
 `<data_dir>/meta-backup` on every voter (and `_meta-backup/` in the bucket
 on S3). If quorum is lost but a voter survives, stop it and run
-`rsearch metastore force-new-cluster --yes`: it becomes the only voter of a
-new cluster with everything it had applied. If every voter's disk is
+`rsearch metastore force-new-cluster --yes`: it applies the rest of its
+log and becomes the only voter of a new cluster. If every voter's disk is
 lost, `rsearch metastore restore <backup.snap>` rebuilds from a backup
-and starts in **safe mode** (no GC, retention, merges or orphan sweeps)
 while split files newer than the backup are re-registered from their
-footers; `GET /_rsearch/cluster/safe_mode` shows it and `DELETE` ends it.
-After either, wipe `<data_dir>/meta` on every other node and restart them
-to rejoin. `rsearch metastore dump|get` inspects a stopped node's replica.
+footers. Both start the new cluster in **safe mode** (no GC, retention,
+merges or orphan sweeps). After either, wipe `<data_dir>/meta` on every
+other node and restart them to rejoin, set the voters, and only then end
+safe mode with `DELETE /_rsearch/cluster/safe_mode` (it never ends on its
+own; `GET` shows it). `rsearch metastore dump|get` inspects a stopped node's replica.
 
 **Monitoring.** `/metrics` exports `rsearch_raft_*` (term, leadership,
 commit/applied indexes, follower lag, quorum-ack age),

@@ -98,6 +98,11 @@ pub(crate) const SCROLLS: Table = TableDefinition::new("scrolls");
 /// (expires i64, id str)
 pub(crate) const SCROLLS_BY_EXPIRY: Table = TableDefinition::new("scrolls_by_expiry");
 
+/// req_id -> stored reply of an applied request (retry dedup).
+pub(crate) const REQUESTS: Table = TableDefinition::new("requests");
+/// (created i64, req_id str) — expiry order.
+pub(crate) const REQUESTS_BY_TIME: Table = TableDefinition::new("requests_by_time");
+
 /// Every table, for snapshot export/import and dumps.
 pub(crate) const ALL: &[Table] = &[
     META,
@@ -138,4 +143,6 @@ pub(crate) const ALL: &[Table] = &[
     RULES_BY_NAME,
     SCROLLS,
     SCROLLS_BY_EXPIRY,
+    REQUESTS,
+    REQUESTS_BY_TIME,
 ];

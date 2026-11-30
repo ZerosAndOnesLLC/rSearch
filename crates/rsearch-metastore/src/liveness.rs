@@ -33,6 +33,10 @@ pub(crate) struct Heartbeat {
     pub(crate) address: Option<String>,
 }
 
+/// A durable `last_seen` this recent means the node was live under the
+/// previous leader: the leader refreshes it every 5 minutes for live nodes.
+const RECENT_MS: u64 = 6 * 60 * 1000;
+
 #[derive(Default)]
 struct LeaderSide {
     /// Term whose view `seen` belongs to.
@@ -50,16 +54,32 @@ pub(crate) struct Liveness {
 }
 
 impl Liveness {
-    /// On a new leadership term, start every registered node as seen now
-    /// (they had a leader-confirmed heartbeat recently enough to still be
-    /// registered); a node that is really gone ages out normally. This
-    /// avoids treating the whole cluster as dead right after an election.
-    pub(crate) fn seed_term(&self, term: u64, registered: impl Iterator<Item = String>) {
+    /// On a new leadership term, seed the view from the durable registry:
+    /// a node whose coarse `last_seen` is recent (it was live under the
+    /// previous leader) starts as seen now, so an election doesn't make the
+    /// cluster look dead; a node not seen for longer keeps its real age, so
+    /// an election neither revives a dead node nor restarts its expiry.
+    pub(crate) fn seed_term(
+        &self,
+        term: u64,
+        registered: impl Iterator<Item = (String, i64)>,
+        now_ms: i64,
+    ) {
         let mut side = self.leader.lock().unwrap_or_else(|p| p.into_inner());
         if side.term != Some(term) {
             let now = Instant::now();
             side.term = Some(term);
-            side.seen = registered.map(|id| (id, now)).collect();
+            side.seen = registered
+                .map(|(id, last_seen_ms)| {
+                    let age_ms = (now_ms - last_seen_ms).max(0) as u64;
+                    let seen = if age_ms <= RECENT_MS {
+                        now
+                    } else {
+                        now.checked_sub(std::time::Duration::from_millis(age_ms)).unwrap_or(now)
+                    };
+                    (id, seen)
+                })
+                .collect();
         }
     }
 
@@ -112,12 +132,14 @@ mod tests {
     #[test]
     fn new_term_seeds_registered_nodes_as_live() {
         let l = Liveness::default();
-        l.seed_term(3, ["a".to_string(), "b".to_string()].into_iter());
+        let now = 10_000_000;
+        l.seed_term(3, [("a".to_string(), now - 60_000), ("dead".to_string(), now - 3_600_000)].into_iter(), now);
         assert!(l.age_secs("a", true).unwrap() < 1.0);
+        assert!(l.age_secs("dead", true).unwrap() > 3_000.0, "an election doesn't revive a dead node");
         assert!(l.age_secs("zzz", true).is_none());
         // Re-seeding within the same term keeps observations.
         l.leader_record("c");
-        l.seed_term(3, std::iter::empty());
+        l.seed_term(3, std::iter::empty(), now);
         assert!(l.age_secs("c", true).is_some());
     }
 

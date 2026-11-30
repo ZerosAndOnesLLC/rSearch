@@ -20,6 +20,12 @@ pub(crate) struct Request {
     pub fence_term: Option<u64>,
     /// The mutation.
     pub cmd: Command,
+    /// Idempotency key: one per logical write, reused by its retries. A
+    /// retried proposal whose first attempt committed (the outcome was
+    /// unknown after a leader change) gets the first attempt's reply
+    /// instead of being applied twice.
+    #[serde(default)]
+    pub req_id: Option<String>,
 }
 
 impl std::fmt::Display for Request {

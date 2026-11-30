@@ -95,12 +95,46 @@ pub(crate) fn get_row<T: Txn>(txn: &T, table: &str, key: &str) -> MetastoreResul
         .iter()
         .find(|t| redb::TableHandle::name(*t) == table)
         .ok_or_else(|| MetastoreError::Invalid(format!("no table named '{table}'")))?;
-    // Ids are u64 keys; everything else is a string key.
-    let encoded = match key.parse::<u64>() {
-        Ok(id) => KeyBuf::new().u64(id).into_vec(),
-        Err(_) => KeyBuf::new().str(key).into_vec(),
-    };
+    let encoded = encode_lookup_key(table, key)?;
     Ok(txn.get_raw(*t, &encoded)?.map(|v| render_value(&v)))
+}
+
+/// Tables keyed by a numeric id.
+const ID_TABLES: &[&str] = &[
+    "streams",
+    "stream_stats",
+    "splits",
+    "users",
+    "api_keys",
+    "alerts",
+    "routing_rules",
+];
+
+/// Encode a lookup key: `meta` keys are raw bytes, id-keyed tables take a
+/// number, other tables a name. `str:` / `id:` / `raw:` prefixes override
+/// (e.g. `str:2024` for a stream literally named 2024).
+fn encode_lookup_key(table: &str, key: &str) -> MetastoreResult<Vec<u8>> {
+    let as_id = |k: &str| {
+        k.parse::<u64>()
+            .map(|id| KeyBuf::new().u64(id).into_vec())
+            .map_err(|_| MetastoreError::Invalid(format!("'{k}' is not a numeric id")))
+    };
+    if let Some(k) = key.strip_prefix("str:") {
+        return Ok(KeyBuf::new().str(k).into_vec());
+    }
+    if let Some(k) = key.strip_prefix("id:") {
+        return as_id(k);
+    }
+    if let Some(k) = key.strip_prefix("raw:") {
+        return Ok(k.as_bytes().to_vec());
+    }
+    if table == "meta" {
+        return Ok(key.as_bytes().to_vec());
+    }
+    if ID_TABLES.contains(&table) {
+        return as_id(key);
+    }
+    Ok(KeyBuf::new().str(key).into_vec())
 }
 
 /// Write every row (or one table's) as JSON lines. Returns rows written.
@@ -147,9 +181,14 @@ fn reset_raft(meta_dir: &Path, store: &StateStore, safe_mode: bool) -> Metastore
     Ok(())
 }
 
-/// Quorum lost but this voter survived: keep every entry it applied and
-/// make it the only voter of a new cluster on its next start. Prefer this
-/// over [`restore`] — it loses nothing this node had applied.
+/// Quorum lost but this voter survived: make it the only voter of a new
+/// cluster on its next start. Every entry in its log beyond what it had
+/// applied is applied first — entries the old leader may have committed
+/// (and acknowledged) before this node learned so. That can include
+/// entries that never committed; keeping them is the safe side, as etcd's
+/// force-new-cluster does. The node starts in safe mode so nothing
+/// referenced only by lost entries is swept before an operator checks.
+/// Prefer this over [`restore`].
 pub fn force_new_cluster(meta_dir: &Path) -> MetastoreResult<()> {
     if !state_path(meta_dir).exists() {
         return Err(MetastoreError::Config(format!(
@@ -157,18 +196,71 @@ pub fn force_new_cluster(meta_dir: &Path) -> MetastoreResult<()> {
             meta_dir.display()
         )));
     }
+    // Opening takes redb's exclusive lock: this fails while the node runs.
     let store = StateStore::open(&state_path(meta_dir))?;
-    reset_raft(meta_dir, &store, false)
+    let applied = store.read(|t| crate::raft::state_machine::applied_state(t))?.0;
+    let log = meta_dir.join("raft.redb");
+    if log.exists() {
+        let entries =
+            crate::raft::log_store::read_entries_after(&log, applied.as_ref().map(|a| a.index))?;
+        if !entries.is_empty() {
+            store.write(|txn| {
+                for entry in &entries {
+                    if let openraft::EntryPayload::Normal(req) = &entry.payload {
+                        crate::state::apply::apply_request(txn, req, entry.log_id.leader_id.term)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+    reset_raft(meta_dir, &store, true)
 }
 
 /// Every voter's disk is lost: rebuild the state from a backup snapshot
 /// (`meta-backup/*.snap`). The node starts a new cluster in **safe mode**:
 /// GC, retention, merges and orphan sweeps stay off while the leader
-/// re-registers split files newer than the backup, until it finishes or
-/// an operator clears safe mode.
-pub fn restore(meta_dir: &Path, snapshot: &Path) -> MetastoreResult<()> {
-    std::fs::create_dir_all(meta_dir)?;
+/// re-registers split files newer than the backup, until an operator
+/// clears safe mode.
+///
+/// The backup is fully loaded and checked in a scratch directory first; an
+/// existing `meta_dir` is replaced only with `replace`, only after that
+/// succeeds, and only if no running node holds it.
+pub fn restore(meta_dir: &Path, snapshot: &Path, replace: bool) -> MetastoreResult<()> {
+    let scratch = meta_dir.with_extension("restoring");
+    match std::fs::remove_dir_all(&scratch) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::create_dir_all(&scratch)?;
+    let loaded = (|| -> MetastoreResult<()> {
+        let store = StateStore::open(&state_path(&scratch))?;
+        store.import(snapshot)?;
+        Ok(())
+    })();
+    if let Err(e) = loaded {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(e);
+    }
+    if state_path(meta_dir).exists() {
+        if !replace {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(MetastoreError::Config(format!(
+                "{} already has metastore state; pass --yes to replace it",
+                meta_dir.display()
+            )));
+        }
+        // Fails while a node has the replica open.
+        drop(StateStore::open(&state_path(meta_dir)).map_err(|e| {
+            MetastoreError::Config(format!("{} is in use (stop the node first): {e}", meta_dir.display()))
+        })?);
+        std::fs::remove_dir_all(meta_dir)?;
+    }
+    if let Some(parent) = meta_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&scratch, meta_dir)?;
     let store = StateStore::open(&state_path(meta_dir))?;
-    store.import(snapshot)?;
     reset_raft(meta_dir, &store, true)
 }

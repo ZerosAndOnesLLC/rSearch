@@ -11,8 +11,8 @@ use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 
 use super::types::{LogId, SnapshotMeta, StoredMembership, TypeConfig};
-use crate::state::apply::apply;
-use crate::state::command::{ApplyError, Reply};
+use crate::state::apply::apply_request;
+use crate::state::command::Reply;
 use crate::state::store::StateStore;
 use crate::state::tables::META;
 use crate::state::txn::{StoreError, Txn, TxnMut};
@@ -65,26 +65,74 @@ impl StateMachine {
         })
     }
 
-    fn current_paths(&self) -> (PathBuf, PathBuf) {
-        (self.snap_dir.join("current.snap"), self.snap_dir.join("current.meta.json"))
+    fn pointer(&self) -> PathBuf {
+        self.snap_dir.join("current")
     }
 
-    /// Persist `meta` + the data file at `data` as the current snapshot.
+    fn paths_for(&self, id: &str) -> (PathBuf, PathBuf) {
+        (
+            self.snap_dir.join(format!("snap-{id}.snap")),
+            self.snap_dir.join(format!("snap-{id}.meta.json")),
+        )
+    }
+
+    /// Publish `meta` + the data file at `data` as the current snapshot.
+    /// Snapshot files are immutable and named by their log id; the
+    /// `current` pointer flips atomically, so a reader always gets a meta
+    /// and data file of the same snapshot. The previous two snapshots are
+    /// kept for transfers still reading them.
     fn set_current(&self, meta: &SnapshotMeta, data: &Path) -> io::Result<SnapshotFile> {
-        let (snap, meta_path) = self.current_paths();
+        let id = snapshot_id(meta);
+        let (snap, meta_path) = self.paths_for(&id);
         if data != snap {
             let tmp = snap.with_extension("snap.tmp");
             std::fs::copy(data, &tmp)?;
             std::fs::File::open(&tmp)?.sync_all()?;
             std::fs::rename(&tmp, &snap)?;
         }
-        let tmp_meta = meta_path.with_extension("json.tmp");
-        std::fs::write(&tmp_meta, serde_json::to_vec(meta).map_err(io_err)?)?;
-        std::fs::File::open(&tmp_meta)?.sync_all()?;
-        std::fs::rename(&tmp_meta, &meta_path)?;
+        write_synced(&meta_path, &serde_json::to_vec(meta).map_err(io_err)?)?;
+        write_synced(&self.pointer(), id.as_bytes())?;
         std::fs::File::open(&self.snap_dir)?.sync_all()?;
+        self.prune(&id)?;
         Ok(SnapshotFile { path: snap })
     }
+
+    /// Delete snapshot files older than the two before `current`.
+    fn prune(&self, current: &str) -> io::Result<()> {
+        let mut ids: Vec<(u64, String)> = std::fs::read_dir(&self.snap_dir)?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let id = name.strip_prefix("snap-")?.strip_suffix(".snap")?.to_string();
+                let index = id.rsplit('-').next()?.parse().ok()?;
+                Some((index, id))
+            })
+            .collect();
+        ids.sort();
+        let keep: Vec<String> = ids.iter().rev().take(3).map(|(_, id)| id.clone()).collect();
+        for (_, id) in ids {
+            if id != current && !keep.contains(&id) {
+                let (snap, meta) = self.paths_for(&id);
+                let _ = std::fs::remove_file(snap);
+                let _ = std::fs::remove_file(meta);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn snapshot_id(meta: &SnapshotMeta) -> String {
+    match &meta.last_log_id {
+        Some(l) => format!("{}-{}", l.leader_id.term, l.index),
+        None => "0-0".to_string(),
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
@@ -145,13 +193,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     let reply = match &entry.payload {
                         EntryPayload::Blank => Reply::Unit,
                         EntryPayload::Normal(req) => {
-                            let appended = entry.log_id.leader_id.term;
-                            match req.fence_term {
-                                Some(proposed) if proposed != appended => {
-                                    Reply::Err(ApplyError::Fenced { proposed, appended })
-                                }
-                                _ => apply(txn, req.now_ms, &req.cmd)?,
-                            }
+                            apply_request(txn, req, entry.log_id.leader_id.term)?
                         }
                         EntryPayload::Membership(m) => {
                             let stored = StoredMembership::new(Some(entry.log_id.clone()), m.clone());
@@ -195,19 +237,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let meta = meta.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = this.snap_lock.lock().unwrap_or_else(|p| p.into_inner());
-            this.store.import(&snapshot.path)?;
-            // The imported state carries its own applied id/membership;
-            // they must match what the leader says the snapshot holds.
-            let (applied, _) = this.store.read(|txn| applied_state(txn))?;
-            if applied != meta.last_log_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "snapshot data is at {applied:?} but its meta says {:?}",
-                        meta.last_log_id
-                    ),
-                ));
-            }
+            // The data carries its own applied id: it must be the state the
+            // meta describes, checked on the loaded copy BEFORE it replaces
+            // the live state (a mismatch leaves the replica untouched).
+            let expected = meta.last_log_id.clone();
+            this.store.import_checked(&snapshot.path, |txn| {
+                let (applied, _) = applied_state(txn)?;
+                if applied != expected {
+                    return Err(StoreError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("snapshot data is at {applied:?} but its meta says {expected:?}"),
+                    )));
+                }
+                Ok(())
+            })?;
             this.set_current(&meta, &snapshot.path)?;
             Ok(())
         })
@@ -218,7 +261,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<openraft::alias::SnapshotOf<TypeConfig, SnapshotFile>>, io::Error> {
-        let (snap, meta_path) = self.current_paths();
+        let _guard = self.snap_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let id = match std::fs::read_to_string(self.pointer()) {
+            Ok(id) => id.trim().to_string(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let (snap, meta_path) = self.paths_for(&id);
         if !snap.exists() || !meta_path.exists() {
             return Ok(None);
         }

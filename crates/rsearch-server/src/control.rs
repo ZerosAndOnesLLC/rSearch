@@ -86,17 +86,15 @@ struct BackupCtl {
 
 #[derive(Default)]
 struct RecoveryState {
-    since: Option<std::time::Instant>,
-    clean_passes: u32,
-    missing_checked: bool,
+    /// When the missing-object check last ran.
+    missing_checked: Option<std::time::Instant>,
+    /// When the "still in safe mode" reminder was last logged.
+    reminded: Option<std::time::Instant>,
 }
 
-/// Safe mode lasts at least this long, so every node's startup reconcile
-/// has reported its local split files before the leader declares the
-/// re-registration complete.
-const RECOVERY_MIN: Duration = Duration::from_secs(600);
-/// Consecutive passes that found nothing new before safe mode ends.
-const RECOVERY_CLEAN_PASSES: u32 = 3;
+/// How often safe mode re-checks split rows for missing objects (nodes
+/// rejoining later drop their phantom placement rows as they reconcile).
+const MISSING_CHECK_EVERY: Duration = Duration::from_secs(600);
 /// Keys re-registered per tick.
 const RECOVERY_BATCH: i64 = 1_000;
 
@@ -1263,26 +1261,60 @@ impl ControlPlane {
         if self.backup.to_object_store {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.storage.put_file(&format!("_meta-backup/{name}"), &path).await?;
+            // Keep the newest `keep` in the bucket too (names sort by time:
+            // meta-<unix ms>-<index>.snap).
+            let mut keys: Vec<(u64, String)> = self
+                .storage
+                .list("_meta-backup/")
+                .await?
+                .into_iter()
+                .filter_map(|k| {
+                    let ms = k.strip_prefix("_meta-backup/meta-")?.split('-').next()?.parse().ok()?;
+                    Some((ms, k))
+                })
+                .collect();
+            keys.sort();
+            let excess = keys.len().saturating_sub(self.backup.keep.max(1));
+            for (_, key) in keys.into_iter().take(excess) {
+                if let Err(e) = self.storage.delete(&key).await {
+                    warn!(key, error = %e, "pruning an old metastore backup failed");
+                }
+            }
         }
         info!(backup = %path.display(), "metastore backup written");
         Ok(())
     }
 
-    /// Safe-mode recovery after `rsearch metastore restore`: register
-    /// split files the restored state does not know (written after the
-    /// backup), and retire split rows whose object is gone (GC'd after the
-    /// backup). Ends safe mode once several passes in a row find nothing
-    /// new, no sooner than [`RECOVERY_MIN`].
+    /// Safe-mode recovery after `rsearch metastore restore` or
+    /// `force-new-cluster`: register split files the recovered state does
+    /// not know (written after the backup), and periodically retire split
+    /// rows whose object is gone. Safe mode only ends by operator request
+    /// (`DELETE /_rsearch/cluster/safe_mode`), once every node has rejoined
+    /// and reconciled — the leader cannot know when that is.
     async fn recovery_job(&self) -> anyhow::Result<()> {
-        let check_missing = {
+        let (check_missing, remind) = {
             let mut st = self.recovery.lock().unwrap();
-            st.since.get_or_insert_with(std::time::Instant::now);
-            !st.missing_checked
+            let due = |at: &mut Option<std::time::Instant>, every: Duration| {
+                let due = at.is_none_or(|t| t.elapsed() >= every);
+                if due {
+                    *at = Some(std::time::Instant::now());
+                }
+                due
+            };
+            (
+                due(&mut st.missing_checked, MISSING_CHECK_EVERY),
+                due(&mut st.reminded, Duration::from_secs(300)),
+            )
         };
+        if remind {
+            warn!(
+                "metastore is in safe mode: GC, retention, merges and orphan sweeps are paused; \
+                 once every node has rejoined, end it with DELETE /_rsearch/cluster/safe_mode"
+            );
+        }
         let mut changed = 0u64;
         if check_missing {
             changed += self.retire_missing_splits().await?;
-            self.recovery.lock().unwrap().missing_checked = true;
         }
         let candidates: Vec<String> = if self.replication.is_some() {
             // Nodes' safe-mode reconcile records their unknown local files,
@@ -1307,22 +1339,8 @@ impl ControlPlane {
                 }
             }
         }
-        let done = {
-            let mut st = self.recovery.lock().unwrap();
-            if changed == 0 && failed == 0 {
-                st.clean_passes += 1;
-            } else {
-                st.clean_passes = 0;
-            }
-            st.clean_passes >= RECOVERY_CLEAN_PASSES
-                && st.since.is_some_and(|s| s.elapsed() >= RECOVERY_MIN)
-        };
-        if changed > 0 {
-            info!(changed, "recovery: metastore reconciled with stored splits");
-        }
-        if done {
-            self.metastore.set_safe_mode(false).await?;
-            info!("recovery complete: leaving safe mode, destructive jobs resume");
+        if changed > 0 || failed > 0 {
+            info!(changed, failed, "recovery: metastore reconciled with stored splits");
         }
         Ok(())
     }
@@ -1387,7 +1405,16 @@ impl ControlPlane {
                 .await?;
             let mut missing = Vec::new();
             for split in splits {
-                if !self.storage.exists(&split.storage_key).await? {
+                // On the replicated backend `exists` is answered from the
+                // (restored) placement rows; ask the rows directly instead.
+                // Each node's reconcile verify drops rows whose file it
+                // lacks, so a split left with no holder has no copy.
+                let gone = if self.replication.is_some() {
+                    self.metastore.object_size(&split.storage_key).await?.is_none()
+                } else {
+                    !self.storage.exists(&split.storage_key).await?
+                };
+                if gone {
                     missing.push(split.split_id);
                 }
             }
