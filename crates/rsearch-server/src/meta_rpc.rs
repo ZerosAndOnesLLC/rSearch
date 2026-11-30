@@ -159,7 +159,10 @@ pub fn router(state: MetaRpcState) -> Router {
         .layer(axum::extract::DefaultBodyLimit::disable());
     buffered
         .merge(streamed)
-        .layer(axum::middleware::from_fn_with_state(state.clone(), require_token))
+        // route_layer, not layer: a plain layer also wraps the fallback, so
+        // once this router is merged into the API router every unknown path
+        // would answer 401 instead of the API's 404.
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token))
         .with_state(state)
 }
 
@@ -360,4 +363,53 @@ pub fn starting_router(rpc: Router) -> Router {
             })),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(token: Option<&str>) -> MetaRpcState {
+        MetaRpcState {
+            metastore: Arc::new(OnceLock::new()),
+            token_digest: token.map(crypto::token_digest),
+            backup_dir: PathBuf::from("unused"),
+            backup_keep: 1,
+        }
+    }
+
+    async fn status(app: &Router, method: &str, uri: &str, token: Option<&str>) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(INTERNAL_TOKEN_HEADER, t);
+        }
+        app.clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn token_check_does_not_capture_unknown_paths() {
+        for token in [None, Some("secret")] {
+            let app = Router::new()
+                .route("/known", get(|| async { "ok" }))
+                .merge(router(state(token)));
+            for uri in ["/a/b", "/idx/_alias/x", "/_scripts/s", "/_rsearch/nope"] {
+                assert_eq!(status(&app, "PUT", uri, None).await, StatusCode::NOT_FOUND, "{uri}");
+            }
+            assert_eq!(status(&app, "GET", "/known", None).await, StatusCode::OK);
+            assert_eq!(
+                status(&app, "POST", "/_rsearch/internal/meta/x", None).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // A valid token passes the check (the metastore is not open yet).
+        let app = router(state(Some("secret")));
+        assert_eq!(
+            status(&app, "POST", "/_rsearch/internal/meta/x", Some("secret")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }
