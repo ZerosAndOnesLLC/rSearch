@@ -445,9 +445,11 @@ per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
       (`/_rsearch/internal/debug/{dump,get}`), `rsearch_raft_*`
       and clock-skew metrics, `rsearch_control_leader` from Raft, `_cluster/health`
       reflects quorum/readiness/safe mode.
-- [ ] 15.9 Remove Postgres: sqlx + migrations + `metastore_pg.rs`, postgres compose
+- [x] 15.9 Remove Postgres: sqlx + migrations + `metastore_pg.rs`, postgres compose
       services, `DATABASE_URL` everywhere; port psql-based scripts (`tests/cluster/*`,
-      `tests/e2e/run-e2e.sh`, `scripts/bench.sh`) to the dump/get surface;
+      `tests/e2e/run-e2e.sh`, `scripts/bench.sh`) to the dump/get surface
+      (`tests/cluster/lib-meta.sh`; `control.reconcile_verify_min_age_secs`
+      replaces SQL backdating); S3 reference topology now 3 control voters;
       `deny.toml` (drop md-5 exception, add openraft/redb licences); README,
       ONBOARDING, RELEASING, `rsearch.example.toml`, HA compose + comments;
       1.0 upgrade notes (fresh start + wipe storage, 3 voters, NTP, token

@@ -1,8 +1,8 @@
-//! Control plane: one node at a time (elected via a Postgres advisory
-//! lock) runs the background jobs — split merging, retention enforcement,
-//! garbage collection, and dead-node expiry. Leadership is just holding
-//! the lock connection; kill the leader and another control node takes
-//! over on its next attempt.
+//! Control plane: the metastore's Raft leader runs the background jobs —
+//! split merging, retention enforcement, garbage collection, repair, and
+//! dead-node expiry. Every control-plane write carries the leadership
+//! term (`LeadershipGuard`), so a deposed leader's in-flight work can never
+//! commit; kill the leader and the next elected one takes over.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

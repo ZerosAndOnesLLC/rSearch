@@ -69,12 +69,6 @@ const VERIFY_LOG_CAP: u64 = 20;
 const ORPHAN_MIN_AGE: Duration = Duration::from_secs(3600);
 /// Sweep cadence after the startup pass.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(3600);
-/// Only verify placement rows older than this against disk. Rows are
-/// written strictly after their file, so any age floor suffices; an hour
-/// is pure defense in depth (a future write path that inverts the order,
-/// clock skew) at no cost — a phantom row from a replaced volume is
-/// either already old or ages into the scan within one sweep interval.
-const VERIFY_MIN_ROW_AGE: Duration = Duration::from_secs(3600);
 /// Placement rows fetched per verify page (keyset-paginated).
 const VERIFY_BATCH: i64 = 1000;
 
@@ -84,11 +78,12 @@ pub fn spawn(
     metastore: Metastore,
     node_id: String,
     metrics: Arc<ReconcileMetrics>,
+    verify_min_age: Duration,
 ) {
     tokio::spawn(async move {
         loop {
             if let Some(files_on_disk) = reconcile(&fs, &metastore, &node_id, &metrics).await {
-                verify_placements(&fs, &metastore, &node_id, &metrics, files_on_disk).await;
+                verify_placements(&fs, &metastore, &node_id, &metrics, files_on_disk, verify_min_age).await;
             }
             tokio::time::sleep(RECONCILE_INTERVAL).await;
         }
@@ -174,6 +169,9 @@ async fn verify_placements(
     node_id: &str,
     metrics: &ReconcileMetrics,
     files_on_disk: u64,
+    // Only rows older than this are checked against disk (rows are
+    // written strictly after their file; the floor is defense in depth).
+    verify_min_age: Duration,
 ) {
     let mut after = String::new();
     let mut removed = 0u64;
@@ -184,7 +182,7 @@ async fn verify_placements(
         let keys = match metastore
             .stale_locations_on_node(
                 node_id,
-                VERIFY_MIN_ROW_AGE.as_secs_f64(),
+                verify_min_age.as_secs_f64(),
                 &after,
                 VERIFY_BATCH,
             )

@@ -60,10 +60,10 @@ results=()
 #####################################
 say "===== rsearch (release) ====="
 #####################################
-set -a; source .env; set +a
 pkill -x rsearch 2>/dev/null || true; pause 0.5
+# Wiping the data dir resets everything, metastore included.
 rm -rf ./bench-data
-docker exec rsearch-pg psql -U rsearch -qc "DELETE FROM splits; DELETE FROM streams;" >/dev/null
+RSEARCH_CLUSTER__BOOTSTRAP_SINGLE_NODE=true \
 RSEARCH_NODE__DATA_DIR=./bench-data RSEARCH_STORAGE__ROOT=./bench-data/storage \
   ./target/release/rsearch >/tmp/bench-rsearch.log 2>&1 &
 RS_PID=$!

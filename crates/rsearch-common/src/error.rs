@@ -12,7 +12,7 @@ pub enum RsearchError {
     #[error("storage error: {0}")]
     Storage(String),
 
-    /// Postgres metastore query or connection failed.
+    /// Metastore read or write failed.
     #[error("metastore error: {0}")]
     Metastore(String),
 

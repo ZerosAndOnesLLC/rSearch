@@ -222,6 +222,11 @@ pub struct ControlConfig {
     /// the age covers documents still buffered on an ingest node whose
     /// split has not been cut yet.
     pub tombstone_purge_grace_secs: f64,
+    /// The reconcile verify (replicated backend, every node) checks only
+    /// placement rows at least this old against local disk. Rows are
+    /// written strictly after their file, so this is defense in depth;
+    /// tests shorten it. Default 3600.
+    pub reconcile_verify_min_age_secs: f64,
 }
 
 impl Default for ControlConfig {
@@ -243,6 +248,7 @@ impl Default for ControlConfig {
             schema_upgrade_splits_per_tick: 2,
             dynamic_fields_backfill_splits_per_tick: 20,
             tombstone_purge_grace_secs: 3_600.0,
+            reconcile_verify_min_age_secs: 3_600.0,
         }
     }
 }

@@ -15,7 +15,10 @@ say() { echo "==> $*"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
 fail() { echo "FAIL: $*"; "${COMPOSE[@]}" logs --tail 20 node-1 node-2 node-3 2>/dev/null | tail -40; exit 1; }
 
-psql_t() { "${COMPOSE[@]}" exec -T postgres psql -U rsearch -tAc "$1"; }
+# Metastore reads go through a live node's debug endpoint (the stack's
+# cluster token from docker-compose-replicated.yml).
+META_TOKEN=change-me-openssl-rand-hex-32
+. "$(dirname "$0")/lib-meta.sh"
 
 wait_health() { # port
   for i in $(seq 1 120); do
@@ -40,17 +43,14 @@ count_docs() { # port index
     -H 'Content-Type: application/json' -d '{"size":0}' | jq -r '.hits.total.value // 0'
 }
 
-# Published splits with fewer than $1 copies among node ids $2 (SQL list).
-under_held() {
-  psql_t "SELECT count(*) FROM (
-            SELECT s.storage_key
-            FROM splits s
-            LEFT JOIN object_locations ol
-              ON ol.storage_key = s.storage_key AND ol.node_id IN ($2)
-            WHERE s.state = 'published'
-            GROUP BY s.storage_key
-            HAVING count(ol.node_id) < $1
-          ) u"
+# Published splits with fewer than $1 copies among node ids $2...
+under_held() { # factor node...
+  local factor=$1; shift
+  local base
+  for port in 9201 9202 9203; do
+    curl -sf "http://127.0.0.1:$port/health" >/dev/null && { base="http://127.0.0.1:$port"; break; }
+  done
+  meta_under_held "$base" "$factor" "$@"
 }
 
 # ---------- setup: fresh volumes, build, start ----------
@@ -74,7 +74,7 @@ done
 say "PASS: all three nodes serve all 200 docs"
 
 say "TEST: every published split has 2 recorded copies"
-UNDER=$(under_held 2 "'node-1','node-2','node-3'")
+UNDER=$(under_held 2 node-1 node-2 node-3)
 [ "$UNDER" = "0" ] || fail "$UNDER published splits below replication factor"
 say "PASS: placement at factor 2"
 
@@ -91,7 +91,7 @@ say "PASS: search continuity through data-node death"
 # ---------- repair (proves leadership survived too) ----------
 say "TEST: repair restores factor 2 on survivors"
 for i in $(seq 1 60); do
-  UNDER=$(under_held 2 "'node-1','node-3'")
+  UNDER=$(under_held 2 node-1 node-3)
   [ "$UNDER" = "0" ] && break; pause 1
 done
 [ "$UNDER" = "0" ] || fail "repair left $UNDER splits under-held"
@@ -122,7 +122,7 @@ for port in 9201 9202 9203; do
   C=$(count_docs $port halogs)
   [ "$C" = "260" ] || fail "search on :$port sees $C/260 after rejoin writes"
 done
-UNDER=$(under_held 2 "'node-1','node-2','node-3'")
+UNDER=$(under_held 2 node-1 node-2 node-3)
 [ "$UNDER" = "0" ] || fail "$UNDER splits below factor after rejoin writes"
 say "PASS: rejoined node ingests, replicates, and serves"
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenSearch-compatibility end-to-end test for issues #71–#77 and #80:
 # index deletion, scroll, PUT _mapping, _count, dynamic fields in
-# _mapping, field sorting and _refresh. One all-roles node on the fs backend + Postgres. Every
+# _mapping, field sorting and _refresh. One all-roles node on the fs backend. Every
 # expected shape below was taken from a real OpenSearch 3.6.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -13,21 +13,19 @@ U="http://127.0.0.1:$PORT"
 say() { echo "==> $*"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
 fail() { echo "FAIL: $*"; exit 1; }
+# Metastore reads go through the node's debug endpoint (cluster token).
+META_TOKEN=single-node-test-token
+. "$(dirname "$0")/lib-meta.sh"
 
 PID=""
 cleanup() { [ -n "$PID" ] && kill -9 "$PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
-set -a; source .env; set +a
-DATABASE_URL=${RSEARCH_TEST_DATABASE_URL:-$DATABASE_URL}
 rm -rf "$LOGDIR"; mkdir -p "$LOGDIR"
-# scroll_contexts arrives with this release's migrations (the node applies
-# them at startup), so it may not exist yet on a fresh test database.
-psql "$DATABASE_URL" -qc "DELETE FROM streams; DELETE FROM nodes; DELETE FROM users; DELETE FROM api_keys; DELETE FROM sessions;
-  DO \$\$ BEGIN IF to_regclass('scroll_contexts') IS NOT NULL THEN DELETE FROM scroll_contexts; END IF; END \$\$;" >/dev/null
 
 say "starting node"
-env DATABASE_URL="$DATABASE_URL" \
+env RSEARCH_CLUSTER__BOOTSTRAP_SINGLE_NODE=true \
+  RSEARCH_CLUSTER__INTERNAL_TOKEN="$META_TOKEN" \
   RSEARCH_NODE__ID=compat-1 \
   RSEARCH_NODE__DATA_DIR="$LOGDIR/node" \
   RSEARCH_HTTP__BIND_ADDR="127.0.0.1:$PORT" \
@@ -48,7 +46,6 @@ curl -sf "$U/health" >/dev/null || fail "node did not come up"
 J='Content-Type: application/json'
 ND='Content-Type: application/x-ndjson'
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
-sql() { psql "$DATABASE_URL" -Atc "$1"; }
 # ids of a search in order
 order() { curl -s -XPOST "$U/people/_search" -H "$J" -d "$1" | jq -r '[.hits.hits[]._id] | join(",")'; }
 sortvals() { curl -s -XPOST "$U/people/_search" -H "$J" -d "$1" | jq -c "[.hits.hits[].sort[0]]"; }
@@ -174,7 +171,7 @@ s2=$(curl -s -XPOST "$U/_search/scroll" -H "$J" -d "{\"scroll\":\"1m\",\"scroll_
 s3=$(curl -s -XPOST "$U/_search/scroll" -H "$J" -d "{\"scroll\":\"1m\",\"scroll_id\":\"$SID\"}" | jq -r '.hits.hits[0]._id')
 [ "$s1,$s2,$s3" = "2,1,3" ] || fail "field-sorted scroll: $s1,$s2,$s3"
 [ "$(curl -s -XDELETE "$U/_search/scroll/_all" | jq -r .succeeded)" = true ] || fail "clear _all"
-[ "$(sql "SELECT count(*) FROM scroll_contexts")" = 0 ] || fail "contexts freed"
+[ "$(meta_count "$U" scrolls)" = 0 ] || fail "contexts freed"
 
 say "#71 DELETE /{index}"
 [ "$(code -XDELETE "$U/nope")" = 404 ] || fail "delete missing is 404"
@@ -193,10 +190,10 @@ curl -s -XPOST "$U/people/_bulk?refresh=wait_for" -H "$ND" --data-binary $'{"ind
 [ "$(curl -s "$U/people/_mapping" | jq -r '.people.mappings.properties | keys | join(",")')" = "@timestamp,name" ] || fail "old dynamic fields do not leak into the new index"
 say "  storage reclaimed and the retired row purged"
 for i in $(seq 1 30); do
-  [ "$(sql "SELECT count(*) FROM streams WHERE deleted_at IS NOT NULL")" = 0 ] && break; pause 1
+  [ "$(meta_count "$U" streams '.value.deleted_ms != null')" = 0 ] && break; pause 1
 done
-[ "$(sql "SELECT count(*) FROM streams WHERE deleted_at IS NOT NULL")" = 0 ] || fail "retired stream not purged"
-[ "$(sql "SELECT count(*) FROM splits s JOIN streams st ON st.id = s.stream_id WHERE st.name = 'people'")" -ge 1 ] || fail "new stream keeps its split"
+[ "$(meta_count "$U" streams '.value.deleted_ms != null')" = 0 ] || fail "retired stream not purged"
+[ "$(meta_count "$U" splits ".value.stream_id == $(meta_stream_id "$U" people)")" -ge 1 ] || fail "new stream keeps its split"
 say "  glob and list deletion"
 curl -s -XPUT "$U/tmp_a" >/dev/null; curl -s -XPUT "$U/tmp_b" >/dev/null; curl -s -XPUT "$U/keep" >/dev/null
 [ "$(curl -s -XDELETE "$U/tmp_*,nope_*")" = '{"acknowledged":true}' ] || fail "glob delete"
@@ -234,7 +231,7 @@ FOREIGN=$(curl -s -XPOST "$U/keep/_search?scroll=1m" -H "Authorization: Bearer $
 MINE=$(curl -s -XPOST "$U/app-s/_search?scroll=1m" -H "Authorization: Bearer $KEY" -H "$J" -d '{}' | jq -r '._scroll_id')
 [ "$(code -XDELETE "$U/_search/scroll" -H "Authorization: Bearer $KEY" -H "$J" -d "{\"scroll_id\":\"$FOREIGN\"}")" = 403 ] || fail "scoped key cannot free another tenant's scroll"
 [ "$(curl -s -XDELETE "$U/_search/scroll/_all" -H "Authorization: Bearer $KEY" | jq -r .num_freed)" = 1 ] || fail "scoped _all frees only the key's own contexts"
-[ "$(sql "SELECT count(*) FROM scroll_contexts WHERE id = '$FOREIGN'")" = 1 ] || fail "foreign context survived a scoped _all"
+[ -n "$(meta_get "$U" scrolls "$FOREIGN")" ] || fail "foreign context survived a scoped _all"
 [ "$(code -XPOST "$U/_search/scroll" -H "Authorization: Bearer $TOKEN" -H "$J" -d "{\"scroll_id\":\"$MINE\"}")" = 404 ] || fail "own context was freed"
 
 say "#80 _refresh"

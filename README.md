@@ -13,8 +13,9 @@ no garbage collector.
   provider (CMVP-validated), approved algorithms only, enforced by a
   `cargo deny` gate in CI
 - **Cluster-ready by design** — immutable index splits in object storage
-  (S3, MinIO, or local disk), Postgres metastore/control plane, stateless
-  searchers; a single node is just a cluster of one
+  (S3, MinIO, or local disk), an embedded Raft-replicated metastore (no
+  external database), stateless searchers; a single node is just a
+  cluster of one
 - **HA on plain block storage** — the `replicated` backend keeps split
   copies on N nodes' local disks with quorum writes, peer reads, and
   automatic re-replication; no external object store required
@@ -50,11 +51,8 @@ Passwords (phase 9) use PBKDF2-HMAC-SHA256. Non-security hashing
 (document IDs, cache keys) uses clearly non-cryptographic hashes so
 intent stays auditable.
 
-Documented `deny.toml` exceptions (both wire-protocol legacy, not
-security functions): S3 Content-MD5 integrity headers
-(aws-smithy-checksums), and the unused Postgres legacy md5 auth path in
-sqlx — **deployments must configure Postgres with `scram-sha-256`
-authentication** (the default since Postgres 14).
+Documented `deny.toml` exception (wire-protocol legacy, not a security
+function): S3 Content-MD5 integrity headers (aws-smithy-checksums).
 
 ## Status
 
@@ -66,7 +64,10 @@ memory, ~5× less CPU at 5k events/s, query-latency parity).
 
 Ingest nodes accept logs (`_bulk`, syslog-TLS, GELF), write a local WAL,
 build immutable Tantivy splits, and publish them to object storage. The
-Postgres metastore tracks splits, streams, nodes, and retention. Stateless
+embedded metastore tracks splits, streams, nodes, placement, auth and
+retention: it is replicated with Raft (openraft) across the control-role
+nodes and kept in redb on every node's disk, so there is no database to
+run (design: `docs/raft-metastore.md`). Stateless
 search nodes prune splits by time range via the metastore and execute
 queries directly against storage through a local cache. Splits are read
 in 256 KiB blocks, so a query downloads only the byte ranges it touches —
@@ -92,18 +93,15 @@ GCC assembly). Container images build from the included `Dockerfile`.
 ## Quick start
 
 ```bash
-# 1. dependencies (Postgres 14+ with scram-sha-256, object storage or local disk)
-docker compose up -d postgres minio    # or bring your own
-
-# 2. build (see Install above for toolchain requirements)
+# 1. build (see Install above for toolchain requirements)
 CC=clang CXX=clang++ cargo build --release
 
-# 3. run a single-node cluster (all roles)
-export DATABASE_URL=postgres://rsearch:rsearch@localhost:5432/rsearch
-./target/release/rsearch --roles ingest,search,control
+# 2. run a single-node cluster (all roles; local-disk storage by default,
+#    or point [storage] at S3/MinIO). No database is needed.
+RSEARCH_CLUSTER__BOOTSTRAP_SINGLE_NODE=true ./target/release/rsearch --roles ingest,search,control
 ```
 
-Migrations run automatically at startup. On first boot, auth is in
+On first boot, auth is in
 **bootstrap mode** (a startup warning is logged); create the first admin
 to arm enforcement cluster-wide:
 
@@ -112,8 +110,8 @@ curl -XPUT localhost:9200/_rsearch/users/admin \
   -d '{"password":"choose-a-strong-one"}'
 ```
 
-A reference multi-node topology (2 ingest + 2 search + 1 control over
-Postgres and MinIO) is in `docker-compose.yml`; the kill-a-node test
+A reference multi-node topology (3 control + 2 ingest + 2 search over
+MinIO) is in `docker-compose.yml`; the kill-a-node test
 suite that exercises it is `tests/cluster/run-cluster-test.sh`, and
 `tests/cluster/run-document-mode-test.sh` walks the document-mode API
 end to end on a single node.
@@ -122,7 +120,7 @@ end to end on a single node.
 
 The `replicated` storage backend turns each node's local disk (any block
 device — EBS, iSCSI, plain SATA) into cluster storage with no external
-object store: only rSearch and Postgres run. Every split is written to
+object store and no database: only rSearch runs. Every split is written to
 `storage.replication_factor` nodes (quorum-acknowledged before the
 ingest WAL lets go of the data), reads fall back to a live holder over
 the internal peer API, and the control leader re-replicates the copies
@@ -141,6 +139,8 @@ replication_factor = 2
 
 [cluster]
 internal_token = "<openssl rand -hex 32, same on every node>"
+seed_nodes = ["http://node1.internal:9200", "http://node2.internal:9200", "http://node3.internal:9200"]
+initial_voters = ["node1", "node2", "node3"]   # only read when the cluster is first formed
 ```
 
 Operational notes:
@@ -158,8 +158,10 @@ Operational notes:
   nowhere else to go, repair will fall back to a draining node rather
   than leave a key one failure from loss (the drain job moves the copy
   off again later).
-- Postgres holds placement and all metadata — run it HA too, or it is
-  the single point of failure.
+- The metastore (placement and all metadata) is replicated across the
+  control-role nodes: run 3 (or 5) of them so one (or two) can fail. A
+  minority keeps serving reads but refuses writes. See "Cluster
+  metastore" below.
 - With factor 2, the window between a node dying and repair completing
   is one further failure away from data loss; size
   `repair_stale_secs` and node count accordingly.
@@ -198,6 +200,67 @@ suites exercise the backend: `tests/cluster/run-replicated-test.sh`
 (process-level: kill-a-holder, repair, drain, fan-out GC) and
 `tests/cluster/run-ha-compose-test.sh` (container-level: data-node
 death, leader failover, volume-reattach rejoin).
+
+## Cluster metastore
+
+rSearch keeps its cluster state (streams, splits, placement, nodes,
+users, API keys, alerts, routing rules, scroll contexts) in an embedded
+metastore, the way OpenSearch keeps cluster state: replicated with Raft
+across the **control-role nodes** (the voters; the Raft leader is the
+control leader) and stored in redb under `<data_dir>/meta` on every node.
+Non-control nodes hold a replica as learners, so their reads are local;
+writes go to the leader. Design and guarantees: `docs/raft-metastore.md`.
+
+**Forming a cluster.** A node with no metastore state starts in one of
+three ways (all in `[cluster]`):
+
+- `bootstrap_single_node = true` — a one-node cluster (dev / single box).
+- `initial_voters = ["c1", "c2", "c3"]` + `seed_nodes` — a new HA cluster;
+  the listed control nodes find each other through the seeds and form it.
+  Use 1, 3 or 5 voters (even counts are refused).
+- `seed_nodes` only — join an existing cluster as a learner.
+
+Every multi-node cluster needs `cluster.internal_token` and a
+peer-dialable `node.advertise_addr`. A node's id is persisted in
+`<data_dir>/meta/node_id` and must never change or be reused; give every
+node a persistent data volume.
+
+**Membership.** `GET /_rsearch/cluster/metastore` shows term, leader,
+voters, learners and indexes. `POST /_rsearch/cluster/voters/{id}`
+promotes a learner, `DELETE` on the same path demotes a voter, and
+`DELETE /_rsearch/cluster/members/{id}` removes a dead node (the voter
+count must stay odd).
+
+**Consistency.** Reads come from the local replica. Paths where a stale
+answer would be wrong — auth bootstrap, session/API-key misses, document
+tombstone bounds, scroll contexts — read through the leader's read index.
+`_refresh` and `?refresh` wait until every live replica has applied what
+the flush published, so a search on any node sees it.
+
+**Backups and disaster recovery.** The leader writes a backup every
+`metastore.backup_interval_secs` (default 15 min) to
+`<data_dir>/meta-backup` on every voter (and `_meta-backup/` in the bucket
+on S3). If quorum is lost but a voter survives, stop it and run
+`rsearch metastore force-new-cluster --yes`: it becomes the only voter of a
+new cluster with everything it had applied. If every voter's disk is
+lost, `rsearch metastore restore <backup.snap>` rebuilds from a backup
+and starts in **safe mode** (no GC, retention, merges or orphan sweeps)
+while split files newer than the backup are re-registered from their
+footers; `GET /_rsearch/cluster/safe_mode` shows it and `DELETE` ends it.
+After either, wipe `<data_dir>/meta` on every other node and restart them
+to rejoin. `rsearch metastore dump|get` inspects a stopped node's replica.
+
+**Monitoring.** `/metrics` exports `rsearch_raft_*` (term, leadership,
+commit/applied indexes, follower lag, quorum-ack age),
+`rsearch_metastore_ready`, `rsearch_metastore_safe_mode`,
+`rsearch_metastore_backup_age_seconds` and `rsearch_clock_skew_ms` (NTP
+is required: leader-stamped times drive GC grace, session TTLs and
+alerts). `_cluster/health` is red without a leader, yellow in safe mode.
+
+**Upgrading from 0.x (Postgres).** 1.0 has no migration path: start a
+fresh cluster (empty `data_dir`, empty storage root/bucket prefix) and
+re-ingest. `DATABASE_URL` and `metastore.database_url` are gone (an old
+config key is rejected at startup).
 
 ## Configuration
 
@@ -561,7 +624,7 @@ scrape_configs:
 | `rsearch-common` | Config, roles, FIPS TLS, crypto helpers |
 | `rsearch-storage` | Storage backends: local fs, S3/MinIO, node-replicated |
 | `rsearch-index` | ES-style mappings on Tantivy; immutable split files |
-| `rsearch-metastore` | Postgres metastore: streams, splits, placement, leadership (migrations embedded) |
+| `rsearch-metastore` | Embedded Raft (openraft + redb) metastore: streams, splits, placement, auth, leadership |
 | `rsearch-ingest` | `_bulk`/syslog/GELF parsing, WAL, indexer pipeline |
 | `rsearch-search` | Query-DSL subset executed over published splits |
 

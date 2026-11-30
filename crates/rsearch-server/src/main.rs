@@ -257,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
                 metastore.clone(),
                 config.node_id(),
                 rm,
+                Duration::from_secs_f64(config.control.reconcile_verify_min_age_secs),
             );
             std::sync::Arc::new(rsearch_storage::ReplicatedStorage::new(
                 rsearch_storage::FsStorage::new(config.storage.root.clone()),
