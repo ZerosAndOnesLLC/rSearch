@@ -1,21 +1,22 @@
 # rSearch Working Plan
 
 FIPS-compliant, cluster-ready log search server in Rust. Single static binary,
-OpenSearch-compatible wire subset, Tantivy index engine, Postgres metastore,
+OpenSearch-compatible wire subset, Tantivy index engine, embedded Raft metastore,
 object-storage-backed splits. Graylog/OpenSearch replacement for regulated
 environments.
 
 ## Locked decisions
 
-- **Cluster model**: immutable splits in object storage + Postgres metastore/control
-  plane + stateless searchers. No raft/gossip/shard replication — S3 (or equivalent)
-  is the durability layer, Postgres is the coordination layer. A single node is a
-  cluster of one; scale-out is adding nodes behind a load balancer.
+- **Cluster model**: immutable splits in object storage + an embedded, Raft-replicated
+  metastore/control plane (openraft + redb, voters = control-role nodes, leader =
+  control leader) + stateless searchers. No external database. Postgres was the
+  coordination layer until Phase 15 (issue #91), which superseded the original
+  "no raft" decision. A single node is a cluster of one; scale-out is adding nodes
+  behind a load balancer. Design: `docs/raft-metastore.md`.
 - **Deployment targets**: our AWS (SaaS/internal), customer self-hosted, and
   air-gapped/GovCloud — all first-class. Storage backends S3 / S3-compatible
   (MinIO) / local FS are equal citizens. No external calls, no hard AWS dependency.
-  Postgres is a required external dependency (customer-provided in self-hosted;
-  FIPS-friendly everywhere).
+  No external database (from v1.0, Phase 15).
 - **Ingest durability**: local WAL on ingest nodes + shipper retries (Vector /
   Fluent Bit / syslog senders retry on nack). Replicated WAL / Kafka source are
   deferred, behind the same interface.
@@ -396,6 +397,63 @@ tombstones in the metastore since splits are immutable shared objects):
       refresh → compaction → GET 404); README document-mode section +
       auth doc leading with `Authorization: Bearer`; reply on #34.
 
+## Phase 15 — Embedded Raft metastore, remove Postgres (issue #91, v1.0.0)
+
+Design: `docs/raft-metastore.md`. One PR (`feat/raft-metastore-91`), one commit
+per sub-phase. Breaking: no migration path — v1.0 clusters start fresh.
+
+- [x] 15.0 Design doc (`docs/raft-metastore.md`) + this phase + locked-decision update
+- [ ] 15.1 State machine core in `rsearch-metastore`: pin `openraft`/`redb`; redb
+      tables, key codecs, versioned values, counters, secondary indexes, stats;
+      `Command` enum + `apply` (one write txn, leader-stamped `now`, bounded work,
+      term fencing, CAS swap, tombstone re-stamp, first-admin, cascades); local
+      read API. Unit tests per command (atomicity, constraints, ordering).
+- [ ] 15.2 openraft storage on redb: log store (raft.redb), state-machine adapter
+      (applied id + membership in the apply txn), snapshot build (read-txn export)
+      / install (tmp + atomic swap); single-voter `Metastore::open`; writes via
+      `client_write`, reads local; `LeadershipGuard`; dedicated Raft runtime.
+      Crash/re-apply tests.
+- [ ] 15.3 Port the metastore test suite (`tests/metastore_pg.rs` → Raft, no
+      backdating through `pool()`; explicit `now` instead).
+- [ ] 15.4 Server/ingest/search integration on single node: new config
+      (`cluster.seed_nodes`, `initial_voters`, `bootstrap_single_node`, metastore
+      raft/backup settings; drop `database_url`/`max_connections`), persisted
+      node id + cluster uuid, startup; callers moved to the new API (batched
+      `StageAndPublish`/`RecordLocations`/`DeleteSplits`, guard-fenced control
+      loop with `confirm()` before deletes, mapping CAS, `CreateUser{admin_if_first}`,
+      reconcile writes only missing rows, `api_key_by_hash` read-only); signed
+      scroll tokens + revocation set.
+- [ ] 15.5 Multi-node: openraft network over `/_rsearch/internal/raft/*`, write
+      forwarding (`/_rsearch/internal/meta/write`, never for fenced commands),
+      join/bootstrap, cluster-uuid header, voter/learner admin endpoints,
+      2/4-voter refusal, token + advertise addr required on all multi-node
+      clusters, readiness gate (503), read-index RPC for learners, RYW
+      (write returns log index), refresh-wait fan-out.
+- [ ] 15.6 Liveness: leader-held heartbeats, liveness map in heartbeat replies
+      cached on every node, durable registry (`RegisterNode`/`TouchNodes`),
+      new-leader hold for repair/expire/stray/drain.
+- [ ] 15.7 Backup & DR: `meta-backup/` on voters (+ `_meta-backup/` on s3,
+      excluded from sweeps), `metastore force-new-cluster`, `metastore restore`
+      with safe mode + footer re-registration pass.
+- [ ] 15.8 Ops: `metastore dump|get` CLI + internal debug endpoints, `rsearch_raft_*`
+      and clock-skew metrics, `rsearch_control_leader` from Raft, `_cluster/health`
+      reflects quorum/readiness/safe mode.
+- [ ] 15.9 Remove Postgres: sqlx + migrations + `metastore_pg.rs`, postgres compose
+      services, `DATABASE_URL` everywhere; port psql-based scripts (`tests/cluster/*`,
+      `tests/e2e/run-e2e.sh`, `scripts/bench.sh`) to the dump/get surface;
+      `deny.toml` (drop md-5 exception, add openraft/redb licences); README,
+      ONBOARDING, RELEASING, `rsearch.example.toml`, HA compose + comments;
+      1.0 upgrade notes (fresh start + wipe storage, 3 voters, NTP, token
+      required, backup/restore).
+- [ ] 15.10 Verification: suite single + 3-voter via learner; kill -9 between
+      append/apply; HA compose with no Postgres (leader kill mid-`_bulk` and
+      mid-merge: no lost/dup docs, no double-published merge, no repair storm);
+      1/3 and 2/3 voter loss; fresh-learner auth; concurrent `_id` updates via
+      lagging learners; refresh-on-A/search-on-B parity vs reference OpenSearch;
+      cross-node scroll; restore + force-new-cluster drills; `cargo deny`, FIPS +
+      UBI images; bench (replicated + s3): `_bulk`, search p50/p99, raft
+      commits/s, reconcile log volume, snapshot transfer at millions of rows.
+
 ## Deferred (explicitly out of v1)
 
 - Document mode follow-ups (phase 14): a per-node recent-writes buffer so
@@ -409,14 +467,12 @@ tombstones in the metastore since splits are immutable shared objects):
 - Painless scripting, ingest pipelines/extractors beyond routing rules
 - OpenSearch Dashboards compatibility (Grafana is the v1 dashboard story)
 - kNN/vector search; SQL endpoint
-- Embedded metastore option (SQLite) for tiny single-node installs
 - License-server integration (ls/api) for commercial self-hosted builds
 
 ## Execution rules
 
 One sub-phase at a time; mark [x] when done. `cargo check` clean, then commit
-after each sub-phase. Test migrations with
-`sqlx migrate run --source crates/rsearch-metastore/migrations` before
-committing (migrations live inside the metastore crate so they ship in its
-crates.io package). Update README on significant changes. Commit progress if
+after each sub-phase. Metastore format changes are versioned value upgrades
+inside `rsearch-metastore` (no SQL migrations since Phase 15); cover each with
+a test. Update README on significant changes. Commit progress if
 context gets long.
