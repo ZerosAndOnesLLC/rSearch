@@ -323,8 +323,13 @@ impl IngestPipeline {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let seq = self.next_seq();
             for stream in self.expand_routes(default_stream, &doc) {
+                // Resolved (creating the stream, as inputs always have)
+                // before the append, so the record names the stream row
+                // it belongs to (#102).
+                let stream_id = Some(self.stream_info(&stream).await?.id);
                 items.push(WalItem {
                     stream,
+                    stream_id,
                     id: id.clone(),
                     seq,
                     tombstone: false,
@@ -584,11 +589,23 @@ impl IngestPipeline {
         // the document is re-indexed (upserts only raise, so doing it
         // twice is harmless; skipping it would resurrect the old version).
         let mut pending_tombstones: Vec<rsearch_metastore::NewTombstone> = Vec::new();
+        // Records whose index is gone: deleted, or deleted and re-created
+        // under the same name, since the write was accepted (#102). Replay
+        // never creates an index — a deleted one takes its unpublished
+        // writes with it, as a DELETE /{index} does on a live node.
+        let mut dropped = 0usize;
         for record in records {
             let record = record.map_err(IngestError::Wal)?;
             count += 1;
+            let info = match self.stream_info_if_exists(&record.stream).await? {
+                Some(info) if record.stream_id.is_none_or(|id| id == info.id) => info,
+                _ => {
+                    self.inner.wal.confirm(&[record.pos]);
+                    dropped += 1;
+                    continue;
+                }
+            };
             if record.tombstone {
-                let info = self.stream_info(&record.stream).await?;
                 pending_tombstones.push(rsearch_metastore::NewTombstone {
                     stream_id: info.id,
                     doc_id: record.id.clone(),
@@ -616,7 +633,7 @@ impl IngestPipeline {
                 Ok(text) => Arc::from(text),
                 Err(_) => Arc::from(String::from_utf8_lossy(&record.doc).into_owned()),
             };
-            let stream_id = self.stream_info(&record.stream).await?.id;
+            let stream_id = info.id;
             let tx = self.worker_for(&record.stream).await?;
             self.inner.metrics.queue_depth.fetch_add(1, Ordering::Relaxed);
             if tx
@@ -643,10 +660,36 @@ impl IngestPipeline {
                 .upsert_tombstones(&pending_tombstones)
                 .await?;
         }
-        if count > 0 {
-            info!(count, "replayed WAL records into pipeline");
+        if dropped > 0 {
+            warn!(dropped, "WAL records for deleted indices dropped during replay");
         }
-        Ok(count)
+        if count > 0 {
+            info!(count, dropped, "replayed WAL records into pipeline");
+        }
+        Ok(count - dropped)
+    }
+
+    /// Graceful shutdown: cut and publish every stream's buffered batch on
+    /// this node (bounded by `limit`), so a restart has nothing to replay.
+    /// Writes accepted after this call starts are still WAL-durable and
+    /// replay as usual.
+    pub async fn shutdown(&self, limit: Duration) {
+        let streams: Vec<String> = self.inner.workers.read().unwrap().keys().cloned().collect();
+        let flush_all = async {
+            for stream in &streams {
+                if let Err(e) = self.flush_stream(stream).await {
+                    warn!(stream, error = %e, "shutdown flush failed; its writes will replay");
+                }
+            }
+        };
+        match tokio::time::timeout(limit, flush_all).await {
+            Ok(()) => info!(streams = streams.len(), outstanding = self.inner.wal.outstanding(), "ingest buffers flushed"),
+            Err(_) => warn!(
+                outstanding = self.inner.wal.outstanding(),
+                "shutdown flush exceeded {}s; unflushed writes will replay",
+                limit.as_secs()
+            ),
+        }
     }
 
     /// Cut the stream's current batch into a split now and resolve once it

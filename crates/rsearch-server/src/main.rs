@@ -431,6 +431,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let shutdown_pipeline = pipeline.clone();
     let mut state = AppState::new(&config, &roles, metastore.clone(), pipeline, search);
     state.doc_lookup = lookup;
     state.draining = draining_flag;
@@ -491,9 +492,58 @@ async fn main() -> anyhow::Result<()> {
     state.auth.spawn_refresher(state.metastore.clone());
     swap.install(routes::router(state).merge(meta_rpc::router(meta_state)));
     info!("node started");
-    server.await.context("http server task")??;
+    let mut server = server;
+    tokio::select! {
+        result = &mut server => {
+            result.context("http server task")??;
+        }
+        signal = shutdown_signal() => {
+            // Graceful stop (#102): stop taking requests, publish every
+            // buffered batch so the WAL has nothing left to replay, then
+            // leave the metastore cleanly. As PID 1 in a container an
+            // unhandled SIGTERM is ignored, which turned every stop into a
+            // hard kill after the runtime's timeout.
+            info!(signal, "shutting down");
+            server.abort();
+            if let Some(pipeline) = &shutdown_pipeline {
+                pipeline.shutdown(SHUTDOWN_FLUSH_LIMIT).await;
+            }
+        }
+    }
     metastore.shutdown().await;
+    info!("node stopped");
     Ok(())
+}
+
+/// How long a graceful shutdown waits for buffered batches to publish;
+/// anything still unpublished is WAL-durable and replays on restart.
+const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_secs(30);
+
+/// Resolves on SIGTERM or SIGINT (Ctrl-C), naming the signal.
+async fn shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                warn!(error = %e, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => "SIGINT",
+        _ = term => "SIGTERM",
+    }
 }
 
 /// Bind the HTTP(S) listener and serve `app` in the background.
