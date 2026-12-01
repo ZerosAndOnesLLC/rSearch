@@ -917,6 +917,7 @@ async fn handle_bulk_local(
     // The durability point: append every routed copy to the WAL with a
     // single fsync.
     let wal = pipeline.wal().clone();
+    let infos_ref = &infos;
     let wal_items: Vec<WalItem> = writes
         .iter()
         .flat_map(|plan| {
@@ -924,6 +925,7 @@ async fn handle_bulk_local(
             // re-serialize, no byte copy — the Arc is shared).
             plan.routes.iter().map(move |stream| WalItem {
                 stream: stream.clone(),
+                stream_id: infos_ref.get(stream).map(|i| i.id),
                 id: plan.item.doc_id.clone(),
                 seq: plan.seq,
                 tombstone: replaces(plan, stream),

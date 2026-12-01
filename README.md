@@ -189,6 +189,21 @@ Operational notes:
 - The ingest WAL stays node-local: docs acked but not yet published when
   a node dies are recovered by WAL replay when that node (or its volume)
   returns — same recovery story as the fs backend.
+
+**Restarts and the WAL (#102).** Every write is fsynced to the WAL before
+it is acknowledged, and once its split is published the record is marked
+done in a per-segment `.ack` file (fsynced). A restart replays only what
+was never published, so a crash neither loses acknowledged writes nor
+duplicates published ones. A segment whose records are all published is
+deleted at once. Replay never creates an index: writes to an index that
+was deleted (or deleted and re-created) after they were accepted are
+dropped, as a live node drops them. On SIGTERM or Ctrl-C a node stops
+taking requests, publishes every buffered batch (up to 30s; anything left
+replays on the next start) and leaves the metastore cleanly, so a graceful
+restart has nothing to replay — this also makes `docker stop`, `pct stop`
+and Kubernetes terminations clean, where rSearch runs as PID 1.
+`tests/cluster/run-wal-replay-test.sh` restarts a node both ways and
+checks the counts.
 - TLS between peers uses the FIPS provider; set `cluster.peer_ca_file`
   to a PEM bundle when node certificates are signed by an internal CA
   (otherwise the public webpki roots apply). Peer endpoints share the
