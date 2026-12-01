@@ -33,6 +33,31 @@ pub enum MetastoreError {
         appended: u64,
     },
 
+    /// A named index (or an index glob in an alias action) matched nothing.
+    #[error("no such index [{0}]")]
+    IndexNotFound(String),
+
+    /// An alias to remove does not exist.
+    #[error("aliases [{0}] missing")]
+    AliasesMissing(String),
+
+    /// An alias name OpenSearch rejects; the payload is the full reason.
+    #[error("{0}")]
+    InvalidAliasName(String),
+
+    /// An index cannot take a name an alias already has.
+    #[error("Invalid index name [{0}], already exists as alias")]
+    IndexNameIsAlias(String),
+
+    /// An alias would have more than one write index.
+    #[error("alias [{alias}] has more than one write index [{}]", indices.join(","))]
+    MultipleWriteIndices {
+        /// The alias.
+        alias: String,
+        /// Its would-be write indices.
+        indices: Vec<String>,
+    },
+
     /// This node is not the metastore leader (for leader-only operations).
     #[error("not the metastore leader")]
     NotLeader,
@@ -71,6 +96,13 @@ impl From<crate::state::command::ApplyError> for MetastoreError {
             A::SplitStateConflict(s) => MetastoreError::SplitStateConflict(s),
             A::Conflict(s) => MetastoreError::Conflict(s),
             A::Invalid(s) => MetastoreError::Invalid(s),
+            A::IndexNotFound(s) => MetastoreError::IndexNotFound(s),
+            A::AliasesMissing(s) => MetastoreError::AliasesMissing(s),
+            A::InvalidAliasName(s) => MetastoreError::InvalidAliasName(s),
+            A::IndexNameIsAlias(s) => MetastoreError::IndexNameIsAlias(s),
+            A::MultipleWriteIndices { alias, indices } => {
+                MetastoreError::MultipleWriteIndices { alias, indices }
+            }
             A::Fenced { proposed, appended } => MetastoreError::Fenced { proposed, appended },
         }
     }

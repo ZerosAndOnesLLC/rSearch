@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::rows::{AlertRow, ApiKeyRow, RoutingRuleRow, StreamRow, UserRow};
-use crate::types::StreamMode;
+use crate::types::{AliasAction, StreamMode};
 
 /// A Raft log payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +183,11 @@ pub(crate) enum Command {
     },
     DeleteRoutingRule { name: String },
 
+    // ---- aliases ----
+    /// One `POST /_aliases` request: every action applies, or none.
+    /// Replies the names of indices a `remove_index` deleted.
+    AliasActions { actions: Vec<AliasAction> },
+
     // ---- scrolls ----
     CreateScroll {
         id: String,
@@ -239,6 +244,7 @@ impl Command {
             Command::RecordAlertRun { .. } => "record_alert_run",
             Command::CreateRoutingRule { .. } => "create_routing_rule",
             Command::DeleteRoutingRule { .. } => "delete_routing_rule",
+            Command::AliasActions { .. } => "alias_actions",
             Command::CreateScroll { .. } => "create_scroll",
             Command::AdvanceScroll { .. } => "advance_scroll",
             Command::DeleteScrolls { .. } => "delete_scrolls",
@@ -266,6 +272,26 @@ pub(crate) enum ApplyError {
     /// Invalid input.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// A named index (or an index glob) matched nothing.
+    #[error("no such index [{0}]")]
+    IndexNotFound(String),
+    /// An alias to remove does not exist.
+    #[error("aliases [{0}] missing")]
+    AliasesMissing(String),
+    /// An alias name OpenSearch rejects; the payload is the full reason.
+    #[error("{0}")]
+    InvalidAliasName(String),
+    /// An index cannot take a name an alias already has.
+    #[error("Invalid index name [{0}], already exists as alias")]
+    IndexNameIsAlias(String),
+    /// An alias would have more than one write index.
+    #[error("alias [{alias}] has more than one write index [{}]", indices.join(","))]
+    MultipleWriteIndices {
+        /// The alias.
+        alias: String,
+        /// Its would-be write indices.
+        indices: Vec<String>,
+    },
     /// Proposed under a leadership term that is no longer current.
     #[error("fenced: proposed in term {proposed}, appended in term {appended}")]
     Fenced {
@@ -291,6 +317,7 @@ pub(crate) enum Reply {
     Alert(AlertRow),
     Rule(RoutingRuleRow),
     Inserted(Vec<Option<bool>>),
+    Names(Vec<String>),
     Err(ApplyError),
 }
 

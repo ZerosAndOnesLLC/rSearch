@@ -523,7 +523,7 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       fan-out merged with the existing split merge (sort/aggs/scroll/
       search_after across streams); auth re-check per expanded stream;
       `_index` on each hit. Prerequisite for aliases and templates.
-- [ ] 16.2 Aliases: `PUT/POST/DELETE /{index}/_alias(es)/{name}`,
+- [x] 16.2 Aliases: `PUT/POST/DELETE /{index}/_alias(es)/{name}`,
       `POST /_aliases` (add/remove/remove_index actions, `is_write_index`,
       `filter`, `routing` accepted), `GET /_alias[/{name}]`,
       `HEAD /_alias/{name}`, `/{index}/_alias`; aliases resolve in search,

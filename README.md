@@ -286,6 +286,7 @@ and IMDS are never touched.
 | Documents | `PUT/POST/GET/HEAD/DELETE /{index}/_doc/{id}`, `POST /{index}/_doc`, `PUT/POST /{index}/_create/{id}`, `POST /{index}/_update/{id}`, `GET /{index}/_source/{id}`, `POST /{index}/_delete_by_query` (document-mode indices) |
 | Search | `POST/GET /_search` and `/{index}/_search` — the index is a name, comma list, globs, `_all`, or `-pattern` exclusions, searched as one (merged sort, totals and aggregations; a missing named index is a 404 unless `ignore_unavailable=true`, an index the sort field is unmapped in is reported as a shard failure) — (`?scroll=` opens a scroll), `POST/GET /_search/scroll[/{id}]`, `DELETE /_search/scroll[/{id}\|/_all]`, `GET/POST /_count` and `/{index}/_count` (same index expressions; `?q=` or a `query` body), `POST/GET /_msearch`, `POST/GET /{index}/_msearch` (default index for header lines without one) |
 | Index admin | `PUT /{index}` (settings + mapping), `PUT /{index}/_mapping` (add fields), `GET /_mapping` and `GET /{index}/_mapping` (declared + dynamic fields; name, list, glob, or `_all`), `DELETE /{index}` (name, list, or glob; `_all` and `*` refused), `GET/HEAD /{index}`, `GET /{index}/_settings`, `POST/GET /{index}/_refresh` and `/_refresh` (name, list, glob, or `_all`), `GET /_cat/indices` |
+| Aliases | `PUT/POST /{index}/_alias(es)/{name}` and `/{index}/_alias(es)` (name in body), `PUT/POST /_alias(es)/{name}` and `PUT /_alias` (index in body), `DELETE /{index}/_alias(es)/{name}` (list, globs, `_all`), `POST /_aliases` (`add`/`remove`/`remove_index`, applied atomically), `GET/HEAD /_alias[/{name}]`, `GET /_aliases`, `GET/HEAD /{index}/_alias[/{name}]`, `aliases` in `PUT /{index}`, `GET /_cat/aliases[/{name}]` (text, `?v`, `?h=`, `?format=json`). An alias resolves wherever an index name does: search, count, msearch and scroll search its indices (each alias `filter` narrows its own index; an index also named directly is unfiltered), writes (`_bulk` items, `_doc`, `_create`, `_update`, deletes) land in its write index (`is_write_index`, or its only index), single-document reads need a one-index alias, and `GET/HEAD /{index}`, `_settings`, `_mapping` and `_refresh` expand it. `routing` is stored and reported but has no effect (no shards). An alias cannot share an index's name, deleting an index removes its aliases, and `DELETE /{alias}` is refused. |
 | Cluster | `GET /`, `GET /_cluster/health`, `GET /_cat/nodes` |
 | Streams | `PUT /_rsearch/streams/{name}/retention`, routing rules under `/_rsearch/routing_rules` |
 | Alerts | `PUT/GET/DELETE /_rsearch/alerts[/{name}]` (scheduled query → webhook) |
@@ -557,8 +558,12 @@ the indices it derives from its tenant names without `*` or an up-front
 list; `*` alone still means every stream (required for `/_bulk` without
 an index in the URL, `/_msearch`, and the Loki API).
 `PUT /{index}`, the document writes and `_delete_by_query` classify as
-stream-scoped `ingest`; document reads, `GET /{index}` and `_settings`
-as stream-scoped `search`. Everything under `/_rsearch/` stays admin.
+stream-scoped `ingest`; document reads, `GET /{index}`, `_settings` and
+`GET /{index}/_alias` as stream-scoped `search` (`GET /_alias` needs
+`*`). Creating or removing aliases is admin, as is everything under
+`/_rsearch/`. A scoped identity needs the alias name in its scope, and
+search, count and single-document requests through an alias are also
+checked against the indices it resolves to.
 
 ### Loki-compatible API (Grafana Logs Drilldown)
 

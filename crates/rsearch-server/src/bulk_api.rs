@@ -392,6 +392,40 @@ async fn handle_bulk_local(
         })
         .collect();
 
+    // An item addressed to an alias goes to the alias's write index.
+    let aliases = state.cached_aliases().await.map_err(|e| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("metastore unavailable: {e}"),
+        )
+    })?;
+    let items: Vec<(usize, rsearch_ingest::BulkItem)> = if aliases.is_empty() {
+        items
+    } else {
+        let mut kept = Vec::with_capacity(items.len());
+        for (position, mut item) in items {
+            match aliases.write_index(&item.stream) {
+                None => kept.push((position, item)),
+                Some(Ok(index)) => {
+                    item.stream = index;
+                    kept.push((position, item));
+                }
+                Some(Err(reason)) => results.push(ItemResult {
+                    position,
+                    body: item_err(
+                        item.action.as_str(),
+                        &item.stream,
+                        Some(&item.doc_id),
+                        400,
+                        "illegal_argument_exception",
+                        &reason,
+                    ),
+                }),
+            }
+        }
+        kept
+    };
+
     // Resolve every named stream's id + mode up front: the mode decides
     // what each action means. Writes create missing streams (as _bulk
     // always has); delete/update against a stream that doesn't exist is a

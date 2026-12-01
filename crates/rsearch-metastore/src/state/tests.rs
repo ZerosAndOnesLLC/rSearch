@@ -460,3 +460,132 @@ fn retried_request_returns_the_first_reply_without_reapplying() {
     let again = f.store.write(|t| apply_request(t, &req, 3)).unwrap();
     assert!(matches!(again, Reply::User(_, false)));
 }
+
+mod aliases {
+    use super::*;
+    use crate::types::{AliasAction, AliasProps};
+
+    fn add(indices: &[&str], alias: &str, props: AliasProps) -> AliasAction {
+        AliasAction::Add {
+            indices: indices.iter().map(|s| s.to_string()).collect(),
+            aliases: vec![alias.to_string()],
+            props,
+        }
+    }
+
+    fn remove(index: &str, alias: &str, must_exist: Option<bool>) -> AliasAction {
+        AliasAction::Remove {
+            indices: vec![index.to_string()],
+            aliases: vec![alias.to_string()],
+            must_exist,
+        }
+    }
+
+    fn act(f: &Fixture, actions: Vec<AliasAction>) -> Reply {
+        f.run(0, Command::AliasActions { actions })
+    }
+
+    fn pairs(f: &Fixture) -> Vec<(String, String)> {
+        f.store
+            .read(super::super::apply_alias::all_aliases)
+            .unwrap()
+            .into_keys()
+            .collect()
+    }
+
+    fn p(a: &str, i: &str) -> (String, String) {
+        (a.to_string(), i.to_string())
+    }
+
+    #[test]
+    fn add_remove_and_globs() {
+        let f = fixture();
+        f.stream("al-a");
+        f.stream("al-b");
+        assert!(matches!(act(&f, vec![add(&["al-*"], "x", AliasProps::default())]), Reply::Names(v) if v.is_empty()));
+        assert_eq!(pairs(&f), [p("x", "al-a"), p("x", "al-b")]);
+        // Remove by alias glob from one index.
+        assert!(matches!(act(&f, vec![remove("al-a", "x*", None)]), Reply::Names(_)));
+        assert_eq!(pairs(&f), [p("x", "al-b")]);
+        // Missing alias: 404 unless must_exist=false.
+        assert!(matches!(
+            act(&f, vec![remove("al-a", "nope", None)]),
+            Reply::Err(ApplyError::AliasesMissing(a)) if a == "nope"
+        ));
+        assert!(matches!(act(&f, vec![remove("al-a", "nope", Some(false))]), Reply::Names(_)));
+        // Unknown index.
+        assert!(matches!(
+            act(&f, vec![add(&["zz"], "y", AliasProps::default())]),
+            Reply::Err(ApplyError::IndexNotFound(i)) if i == "zz"
+        ));
+    }
+
+    #[test]
+    fn a_failed_request_changes_nothing() {
+        let f = fixture();
+        f.stream("al-a");
+        f.stream("al-b");
+        let w = AliasProps {
+            is_write_index: Some(true),
+            ..Default::default()
+        };
+        act(&f, vec![add(&["al-a"], "x", w.clone())]);
+        // The first action would apply, the second breaks the
+        // one-write-index rule: neither lands.
+        let r = act(
+            &f,
+            vec![add(&["al-a"], "y", AliasProps::default()), add(&["al-b"], "x", w)],
+        );
+        assert!(
+            matches!(&r, Reply::Err(ApplyError::MultipleWriteIndices { alias, indices })
+                if alias == "x" && indices == &["al-a", "al-b"]),
+            "{r:?}"
+        );
+        assert_eq!(pairs(&f), [p("x", "al-a")]);
+    }
+
+    #[test]
+    fn names_are_validated_and_exclusive() {
+        let f = fixture();
+        f.stream("al-a");
+        for bad in ["_x", "-x", "a*b", "a,b", "a b"] {
+            assert!(matches!(
+                act(&f, vec![add(&["al-a"], bad, AliasProps::default())]),
+                Reply::Err(ApplyError::InvalidAliasName(_))
+            ));
+        }
+        // An alias cannot take an index's name, nor an index an alias's.
+        assert!(matches!(
+            act(&f, vec![add(&["al-a"], "al-a", AliasProps::default())]),
+            Reply::Err(ApplyError::InvalidAliasName(_))
+        ));
+        act(&f, vec![add(&["al-a"], "x", AliasProps::default())]);
+        assert!(matches!(
+            f.run(0, Command::EnsureStream { name: "x".into(), mode: None }),
+            Reply::Err(ApplyError::IndexNameIsAlias(n)) if n == "x"
+        ));
+    }
+
+    #[test]
+    fn deleting_an_index_drops_its_aliases() {
+        let f = fixture();
+        f.stream("al-a");
+        f.stream("al-b");
+        act(&f, vec![add(&["al-a", "al-b"], "x", AliasProps::default())]);
+        f.run(1, Command::RetireStream { name: "al-a".into() });
+        assert_eq!(pairs(&f), [p("x", "al-b")]);
+        // remove_index deletes the index itself, atomically with the rest.
+        let r = act(
+            &f,
+            vec![
+                add(&["al-b"], "y", AliasProps::default()),
+                AliasAction::RemoveIndex {
+                    indices: vec!["al-b".into()],
+                },
+            ],
+        );
+        assert!(matches!(&r, Reply::Names(v) if v == &["al-b"]), "{r:?}");
+        assert!(pairs(&f).is_empty());
+        assert!(f.store.read(|t| read::get_stream(t, "al-b")).unwrap().is_none());
+    }
+}

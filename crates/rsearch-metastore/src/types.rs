@@ -483,3 +483,85 @@ pub struct ObjectLocation {
     /// Object size in bytes.
     pub size_bytes: i64,
 }
+
+/// An alias's per-index properties (OpenSearch alias metadata). Routing is
+/// stored and reported but has no effect: rSearch has no shards to route.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AliasProps {
+    /// Query DSL every search through the alias is filtered by.
+    pub filter: Option<serde_json::Value>,
+    /// Routing value for writes through the alias.
+    pub index_routing: Option<String>,
+    /// Routing values for searches through the alias.
+    pub search_routing: Option<String>,
+    /// `Some(true)`: writes through the alias land in this index.
+    /// `Some(false)`: never the write index, even when it is the only one.
+    pub is_write_index: Option<bool>,
+    /// Hidden aliases are not matched by wildcard expressions.
+    pub is_hidden: Option<bool>,
+}
+
+/// One alias on one index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AliasRecord {
+    /// Alias name.
+    pub alias: String,
+    /// Index (stream) name the alias points at.
+    pub index: String,
+    /// Filter, routing and write-index flags.
+    pub props: AliasProps,
+}
+
+/// One `POST /_aliases` action. `indices` entries may be globs (`*`),
+/// as may `aliases` in a remove; every action of a request applies
+/// atomically or not at all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AliasAction {
+    /// Point each alias at each index (replacing an existing definition).
+    Add {
+        /// Index names or globs.
+        indices: Vec<String>,
+        /// Alias names (no globs).
+        aliases: Vec<String>,
+        /// Properties every added (alias, index) pair gets.
+        props: AliasProps,
+    },
+    /// Remove aliases from indices.
+    Remove {
+        /// Index names or globs.
+        indices: Vec<String>,
+        /// Alias names or globs.
+        aliases: Vec<String>,
+        /// `Some(false)`: a missing alias is not an error.
+        must_exist: Option<bool>,
+    },
+    /// Delete the indices themselves (and so their aliases).
+    RemoveIndex {
+        /// Index names or globs.
+        indices: Vec<String>,
+    },
+}
+
+/// `*` glob match (any run of characters, including none); a pattern
+/// without `*` is an exact name. Shared by index expressions, alias
+/// patterns and identity stream scopes.
+pub fn glob_matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == name;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !name.starts_with(first) {
+        return false;
+    }
+    let mut rest = &name[first.len()..];
+    // Middle pieces must appear in order; the final piece must end the
+    // name (and not overlap what the earlier pieces consumed).
+    for piece in &parts[1..parts.len() - 1] {
+        match rest.find(piece) {
+            Some(at) => rest = &rest[at + piece.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last) && rest.len() >= last.len()
+}

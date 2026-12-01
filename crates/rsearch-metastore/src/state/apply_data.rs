@@ -47,6 +47,9 @@ pub(crate) fn ensure_stream<T: TxnMut>(
         put_stream(txn, &row)?;
         return Ok(Reply::Stream(row));
     }
+    if super::apply_alias::alias_exists(txn, name)? {
+        return fail(ApplyError::IndexNameIsAlias(name.to_string()));
+    }
     let id = next_id(txn, "stream")?;
     let row = StreamRow {
         id,
@@ -168,6 +171,7 @@ pub(crate) fn retire_stream<T: TxnMut>(txn: &T, now: i64, name: &str) -> StoreRe
     // finished by PurgeDeletedStreams.
     mark_stream_splits(txn, now, row.id, RETIRE_BATCH)?;
     delete_stream_tombstones(txn, row.id, RETIRE_BATCH)?;
+    super::apply_alias::drop_index_aliases(txn, name)?;
     txn.del(STREAMS_BY_NAME, &k_str(name))?;
     row.name = format!(".deleted-{}-{}", row.id, row.name);
     row.deleted_ms = Some(now);

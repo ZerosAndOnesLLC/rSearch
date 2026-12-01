@@ -150,6 +150,51 @@ pub fn router(state: AppState) -> Router {
                 .delete(search_api::delete_index),
         )
         .route("/_cat/indices", get(crate::admin_api::cat_indices))
+        .route("/_cat/aliases", get(crate::alias_api::cat_aliases))
+        .route("/_cat/aliases/{name}", get(crate::alias_api::cat_aliases_named))
+        // Aliases (16.2). GET also answers HEAD.
+        .route(
+            "/_alias",
+            get(crate::alias_api::get_all_aliases).put(crate::alias_api::put_alias_body),
+        )
+        .route(
+            "/_aliases",
+            get(crate::alias_api::get_all_aliases).post(crate::alias_api::post_aliases),
+        )
+        .route(
+            "/_alias/{name}",
+            get(crate::alias_api::get_alias_named)
+                .put(crate::alias_api::put_alias_named)
+                .post(crate::alias_api::put_alias_named),
+        )
+        .route(
+            "/_aliases/{name}",
+            axum::routing::put(crate::alias_api::put_alias_named).post(crate::alias_api::put_alias_named),
+        )
+        .route(
+            "/{index}/_alias",
+            get(crate::alias_api::get_index_aliases)
+                .put(crate::alias_api::put_index_alias_body)
+                .post(crate::alias_api::put_index_alias_body),
+        )
+        .route(
+            "/{index}/_aliases",
+            axum::routing::put(crate::alias_api::put_index_alias_body)
+                .post(crate::alias_api::put_index_alias_body),
+        )
+        .route(
+            "/{index}/_alias/{name}",
+            get(crate::alias_api::get_index_alias)
+                .put(crate::alias_api::put_index_alias)
+                .post(crate::alias_api::put_index_alias)
+                .delete(crate::alias_api::delete_index_alias),
+        )
+        .route(
+            "/{index}/_aliases/{name}",
+            axum::routing::put(crate::alias_api::put_index_alias)
+                .post(crate::alias_api::put_index_alias)
+                .delete(crate::alias_api::delete_index_alias),
+        )
         .route("/_rsearch/routing_rules", get(crate::admin_api::list_rules))
         .route(
             "/_rsearch/routing_rules/{name}",

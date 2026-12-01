@@ -186,7 +186,13 @@ async fn refresh(
             );
         }
     };
-    let targets = match resolve_targets(&streams, expression) {
+    let aliases = match state.cached_aliases().await {
+        Ok(aliases) => aliases,
+        Err(e) => {
+            return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
+        }
+    };
+    let targets = match resolve_targets(&streams, &aliases, expression) {
         Ok(targets) => targets,
         Err(missing) => return index_not_found(&missing),
     };
@@ -235,13 +241,16 @@ async fn refresh(
     .into_response()
 }
 
-/// Expand an index expression (name, comma list, globs, `_all`/`*`/empty
-/// for everything) against the live streams. A named index that does not
-/// exist is the error (OpenSearch's 404); a glob matching nothing is fine.
+/// Expand an index expression (name, alias, comma list, globs over index
+/// and alias names, `_all`/`*`/empty for everything) against the live
+/// streams. A named index that does not exist is the error (OpenSearch's
+/// 404); a glob matching nothing is fine.
 pub(crate) fn resolve_targets<'a>(
     streams: &'a [StreamRecord],
+    aliases: &crate::aliases::AliasMap,
     expression: &str,
 ) -> Result<Vec<&'a StreamRecord>, String> {
+    let by_name = |name: &str| streams.iter().find(|s| s.name == name);
     let expression = expression.trim();
     let mut targets: Vec<&StreamRecord> = Vec::new();
     if expression.is_empty() || expression == "_all" || expression == "*" {
@@ -258,7 +267,15 @@ pub(crate) fn resolve_targets<'a>(
                         .iter()
                         .filter(|s| crate::auth::stream_glob_matches(part, &s.name)),
                 );
-            } else if let Some(stream) = streams.iter().find(|s| s.name == part) {
+                for record in aliases
+                    .records()
+                    .filter(|r| crate::auth::stream_glob_matches(part, &r.alias))
+                {
+                    targets.extend(by_name(&record.index));
+                }
+            } else if let Some(records) = aliases.get(part) {
+                targets.extend(records.iter().filter_map(|r| by_name(&r.index)));
+            } else if let Some(stream) = by_name(part) {
                 targets.push(stream);
             } else {
                 return Err(part.to_string());
@@ -347,24 +364,44 @@ mod tests {
     #[test]
     fn resolves_index_expressions() {
         let streams = vec![stream("app-a"), stream("app-b"), stream("keep")];
-        assert_eq!(names(resolve_targets(&streams, "keep").unwrap()), ["keep"]);
+        let none = crate::aliases::AliasMap::default();
+        assert_eq!(names(resolve_targets(&streams, &none, "keep").unwrap()), ["keep"]);
         assert_eq!(
-            names(resolve_targets(&streams, "app-*").unwrap()),
+            names(resolve_targets(&streams, &none, "app-*").unwrap()),
             ["app-a", "app-b"]
         );
         assert_eq!(
-            names(resolve_targets(&streams, "keep,app-a,keep").unwrap()),
+            names(resolve_targets(&streams, &none, "keep,app-a,keep").unwrap()),
             ["app-a", "keep"]
         );
         for all in ["_all", "*", "", " "] {
             assert_eq!(
-                names(resolve_targets(&streams, all).unwrap()),
+                names(resolve_targets(&streams, &none, all).unwrap()),
                 ["app-a", "app-b", "keep"],
                 "{all:?}"
             );
         }
-        assert!(resolve_targets(&streams, "nomatch-*").unwrap().is_empty());
-        assert_eq!(resolve_targets(&streams, "nope").unwrap_err(), "nope");
-        assert_eq!(resolve_targets(&streams, "keep,nope").unwrap_err(), "nope");
+        assert!(resolve_targets(&streams, &none, "nomatch-*").unwrap().is_empty());
+        assert_eq!(resolve_targets(&streams, &none, "nope").unwrap_err(), "nope");
+        assert_eq!(resolve_targets(&streams, &none, "keep,nope").unwrap_err(), "nope");
+        // Aliases resolve to their indices, by name or by glob.
+        let aliases = crate::aliases::AliasMap::from_records(
+            ["app-a", "app-b"]
+                .iter()
+                .map(|i| rsearch_metastore::AliasRecord {
+                    alias: "apps".into(),
+                    index: i.to_string(),
+                    props: Default::default(),
+                })
+                .collect(),
+        );
+        assert_eq!(
+            names(resolve_targets(&streams, &aliases, "apps").unwrap()),
+            ["app-a", "app-b"]
+        );
+        assert_eq!(
+            names(resolve_targets(&streams, &aliases, "ap*s,keep").unwrap()),
+            ["app-a", "app-b", "keep"]
+        );
     }
 }

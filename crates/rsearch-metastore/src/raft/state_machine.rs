@@ -12,7 +12,7 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 
 use super::types::{LogId, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::state::apply::apply_request;
-use crate::state::command::Reply;
+use crate::state::command::{Command, Reply};
 use crate::state::store::StateStore;
 use crate::state::tables::META;
 use crate::state::txn::{StoreError, Txn, TxnMut};
@@ -180,6 +180,15 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             return Ok(());
         }
         let store = self.store.clone();
+        let touches_aliases = batch.iter().any(|(entry, _)| {
+            matches!(
+                &entry.payload,
+                EntryPayload::Normal(req) if matches!(
+                    req.cmd,
+                    Command::AliasActions { .. } | Command::RetireStream { .. }
+                )
+            )
+        });
         let (batch, replies) = tokio::task::spawn_blocking(move || {
             let replies = store.write(|txn| {
                 let (applied, _) = applied_state(txn)?;
@@ -220,6 +229,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         })
         .await
         .map_err(io_err)??;
+        if touches_aliases {
+            // Committed: readers caching the alias map re-read it.
+            self.store.bump_alias_generation();
+        }
         for ((_, responder), reply) in batch.into_iter().zip(replies) {
             if let Some(r) = responder {
                 r.send(reply);

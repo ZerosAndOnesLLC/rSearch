@@ -83,6 +83,7 @@ strings), so range scans give the ordering SQL used to provide.
 | `api_keys` / `api_keys_by_hash` / `api_keys_by_name` | id / key_hash / name | name, key_hash, actions, streams, created_at (no `last_used_at`) |
 | `alerts` / `alerts_by_name` | id / name | the existing alert columns |
 | `routing_rules` / `routing_rules_by_name` | id / name | the existing rule columns |
+| `aliases` / `aliases_by_index` | (alias, index) / (index, alias) | filter, index_routing, search_routing, is_write_index, is_hidden |
 | `counters` | name | next ids (stream, split, user, api_key, alert, routing_rule, tombstone seq) |
 | `stats_stream` | stream_id | split count/docs/bytes by state, tombstone count, max seq |
 | `stats_node_bytes` | node_id | held bytes |
@@ -92,7 +93,11 @@ strings), so range scans give the ordering SQL used to provide.
 Scroll contexts live in `scrolls` (+ `scrolls_by_expiry`); see "Scrolls".
 
 Cascades and constraints are enforced in apply:
-- deleting a stream removes its splits and tombstones;
+- deleting a stream removes its splits, tombstones and aliases;
+- an index and an alias cannot share a name; an alias has at most one
+  write index; one `POST /_aliases` request is one command, applied
+  atomically (an in-memory alias generation counter, bumped after every
+  alias change, lets nodes cache the alias map);
 - deleting a user removes that user's sessions;
 - `split_id`, `key_hash` and the `name` columns are unique;
 - the CHECK domains (state, role, mode, condition_op, op) are Rust enums.

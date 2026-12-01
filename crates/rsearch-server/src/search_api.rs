@@ -1,4 +1,3 @@
-use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -9,7 +8,13 @@ use serde_json::{Value, json};
 use rsearch_metastore::{MetastoreError, StreamMode};
 use rsearch_search::{SearchError, SearchRequest};
 
+use crate::aliases::{Resolved, resolve_index_names};
 use crate::state::AppState;
+
+/// Key under which a scroll context's stored body keeps the alias
+/// filters its first page resolved (later pages search exactly the same
+/// thing; a scroll body cannot otherwise carry this key).
+const SCROLL_FILTERS_KEY: &str = "_rsearch_stream_filters";
 
 /// POST/GET /{index}/_search (`?scroll=<keep-alive>` opens a scroll). The
 /// index is an expression: a name, comma list, globs, or `_all`.
@@ -89,8 +94,8 @@ async fn run_search(
         }
     }
     let ignore_unavailable = flag(&params, "ignore_unavailable");
-    let streams = match resolve_indices(&state, index, identity.as_ref()).await {
-        Ok(streams) => streams,
+    let Resolved { streams, filters } = match resolve_indices(&state, index, identity.as_ref()).await {
+        Ok(resolved) => resolved,
         Err(response) => return response,
     };
     let mut request = match SearchRequest::parse(index, &body_json) {
@@ -98,6 +103,7 @@ async fn run_search(
         Err(e) => return map_search_error(e),
     };
     request.streams = streams.clone();
+    request.stream_filters = filters.clone();
     request.ignore_unavailable = ignore_unavailable;
     let mut response = match service.search(request).await {
         Ok(response) => response,
@@ -110,6 +116,9 @@ async fn run_search(
         if let Some(map) = stored.as_object_mut() {
             map.remove("aggs");
             map.remove("aggregations");
+            if !filters.is_empty() {
+                map.insert(SCROLL_FILTERS_KEY.to_string(), json!(filters));
+            }
         }
         let cursor = last_hit_sort(&response);
         let total = response["hits"]["total"].clone();
@@ -328,6 +337,11 @@ async fn scroll_page(
         );
     }
     let mut page_body = context.request.clone();
+    let filters: std::collections::HashMap<String, Value> = page_body
+        .as_object_mut()
+        .and_then(|map| map.remove(SCROLL_FILTERS_KEY))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     let mut response = match &context.cursor {
         // The first page had no hits: nothing follows.
         None => empty_scroll_page(&context),
@@ -342,6 +356,7 @@ async fn scroll_page(
             };
             // A stream deleted mid-scroll drops out rather than failing.
             request.streams = streams;
+            request.stream_filters = filters;
             request.ignore_unavailable = true;
             match service.search(request).await {
                 Ok(response) => response,
@@ -580,13 +595,14 @@ async fn run_msearch(state: AppState, default_index: Option<String>, body: Strin
             let ignore_unavailable = header
                 .get("ignore_unavailable")
                 .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
-            let streams = match resolve_index_names(state, &index_pattern).await {
-                Ok(streams) => streams,
+            let Resolved { streams, filters } = match resolve_index_names(state, &index_pattern).await {
+                Ok(resolved) => resolved,
                 Err(e) => return error_item(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e),
             };
             let result = match SearchRequest::parse(&index_pattern, &search_body) {
                 Ok(mut request) => {
                     request.streams = streams;
+                    request.stream_filters = filters;
                     request.ignore_unavailable = ignore_unavailable;
                     service.search(request).await
                 }
@@ -639,75 +655,20 @@ fn flag(params: &std::collections::HashMap<String, String>, name: &str) -> bool 
         .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
 }
 
-/// Expand an index expression into stream names, as OpenSearch does: a
-/// comma list of names and globs, `_all`/`*`/empty for every index, and
-/// `-pattern` entries removing what earlier entries matched. Plain names
-/// are kept as given (the search reports a missing one as 404 unless
-/// `ignore_unavailable`); a glob matching nothing contributes nothing.
-pub(crate) async fn resolve_index_names(state: &AppState, expression: &str) -> Result<Vec<String>, String> {
-    let expression = expression.trim();
-    let parts: Vec<&str> = expression
-        .split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    let needs_listing = parts.is_empty()
-        || parts
-            .iter()
-            .any(|p| *p == "_all" || p.contains('*') || p.starts_with('-'));
-    let all: Arc<Vec<String>> = if needs_listing {
-        state.cached_stream_names().await.map_err(|e| e.to_string())?
-    } else {
-        Arc::new(Vec::new())
-    };
-    Ok(expand_index_expression(&parts, &all))
-}
-
-/// The pure half of [`resolve_index_names`]: `parts` against the known
-/// stream names `all`.
-fn expand_index_expression(parts: &[&str], all: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |out: &mut Vec<String>, name: &str| {
-        if !out.iter().any(|n| n == name) {
-            out.push(name.to_string());
-        }
-    };
-    if parts.is_empty() {
-        for name in all {
-            push(&mut out, name);
-        }
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if let Some(excluded) = part.strip_prefix('-')
-            && i > 0
-        {
-            out.retain(|name| !crate::auth::stream_glob_matches(excluded, name));
-        } else if *part == "_all" || part.contains('*') {
-            let pattern = if *part == "_all" { "*" } else { part };
-            for name in all.iter().filter(|n| crate::auth::stream_glob_matches(pattern, n)) {
-                push(&mut out, name);
-            }
-        } else {
-            push(&mut out, part);
-        }
-    }
-    out
-}
-
-/// [`resolve_index_names`], plus the caller's scope: a scoped identity
+/// [`crate::aliases::resolve_index_names`], plus the caller's scope: a scoped identity
 /// may only search streams it is allowed (the middleware checked the raw
 /// expression, not what it expands to).
 async fn resolve_indices(
     state: &AppState,
     expression: &str,
     identity: Option<&axum::Extension<crate::auth::Identity>>,
-) -> Result<Vec<String>, Response> {
-    let streams = resolve_index_names(state, expression)
+) -> Result<Resolved, Response> {
+    let resolved = resolve_index_names(state, expression)
         .await
         .map_err(|e| es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e))?;
     if let Some(axum::Extension(identity)) = identity
         && !identity.is_admin
-        && let Some(outside) = streams.iter().find(|s| !identity.allows_stream(s))
+        && let Some(outside) = resolved.streams.iter().find(|s| !identity.allows_stream(s))
     {
         return Err(es_error(
             StatusCode::FORBIDDEN,
@@ -718,7 +679,7 @@ async fn resolve_indices(
             ),
         ));
     }
-    Ok(streams)
+    Ok(resolved)
 }
 
 /// GET /{index}/_mapping — Grafana fetches this to discover fields. The
@@ -743,7 +704,13 @@ async fn mappings_for(state: &AppState, expression: &str) -> Response {
             );
         }
     };
-    let targets = match crate::refresh_api::resolve_targets(&streams, expression) {
+    let aliases = match state.cached_aliases().await {
+        Ok(aliases) => aliases,
+        Err(e) => {
+            return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
+        }
+    };
+    let targets = match crate::refresh_api::resolve_targets(&streams, &aliases, expression) {
         Ok(targets) => targets,
         Err(missing) => return index_not_found(&missing),
     };
@@ -826,8 +793,8 @@ async fn run_count(
     } else if let Some(q) = params.get("q") {
         search_body["query"] = json!({"query_string": {"query": q}});
     }
-    let streams = match resolve_indices(&state, index, identity.as_ref()).await {
-        Ok(streams) => streams,
+    let Resolved { streams, filters } = match resolve_indices(&state, index, identity.as_ref()).await {
+        Ok(resolved) => resolved,
         Err(response) => return response,
     };
     let mut request = match SearchRequest::parse(index, &search_body) {
@@ -835,6 +802,7 @@ async fn run_count(
         Err(e) => return map_search_error(e),
     };
     request.streams = streams;
+    request.stream_filters = filters;
     request.ignore_unavailable = flag(&params, "ignore_unavailable");
     // Exact count, never the 10k lower bound a search reports.
     request.track_total_hits = None;
@@ -1034,6 +1002,15 @@ pub async fn put_index(
         }
         None => None,
     };
+    // `aliases` are validated before the index is created, and added
+    // right after it (OpenSearch creates both at once).
+    let alias_actions = match body_json.get("aliases") {
+        None => Vec::new(),
+        Some(aliases) => match crate::alias_api::create_index_alias_actions(&index, aliases) {
+            Ok(actions) => actions,
+            Err(response) => return *response,
+        },
+    };
     let result = async {
         let record = match mode {
             Some(mode) => state.metastore.ensure_stream_with_mode(&index, mode).await?,
@@ -1058,6 +1035,11 @@ pub async fn put_index(
         if let Some(mapping) = &mapping {
             state.metastore.update_stream_mapping(&index, mapping).await?;
         }
+        if !alias_actions.is_empty() {
+            state.metastore.alias_actions(alias_actions).await?;
+        }
+        // This node's glob expansion sees the new index at once.
+        *state.stream_names.lock().unwrap() = None;
         Ok::<_, MetastoreError>(())
     }
     .await;
@@ -1073,6 +1055,15 @@ pub async fn put_index(
             "illegal_argument_exception",
             &format!("index [{index}] already holds data; its mode cannot be changed"),
         ),
+        Err(e @ MetastoreError::IndexNameIsAlias(_)) => es_error_with(
+            StatusCode::BAD_REQUEST,
+            "invalid_index_name_exception",
+            &e.to_string(),
+            json!({"index": index, "index_uuid": "_na_"}),
+        ),
+        Err(e @ (MetastoreError::InvalidAliasName(_)
+        | MetastoreError::MultipleWriteIndices { .. }
+        | MetastoreError::Invalid(_))) => crate::alias_api::alias_error(e),
         Err(e) => es_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -1112,8 +1103,24 @@ pub async fn delete_index(
             return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
         }
     };
+    let aliases = match state.cached_aliases().await {
+        Ok(aliases) => aliases,
+        Err(e) => {
+            return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
+        }
+    };
     let mut targets: Vec<String> = Vec::new();
     for part in expression.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if aliases.get(part).is_some() {
+            return es_error(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                &format!(
+                    "The provided expression [{part}] matches an alias, specify the corresponding \
+                     concrete indices instead."
+                ),
+            );
+        }
         if part.contains('*') {
             targets.extend(
                 names
@@ -1156,20 +1163,38 @@ pub async fn delete_index(
                 );
             }
         }
-        // This node forgets the stream now; peers within their 10s
-        // stream-cache TTLs (their queries see no published splits
-        // meanwhile, and their ingest workers rebind at the next flush).
-        if let Some(pipeline) = &state.pipeline {
-            pipeline.forget_stream(target);
-        }
-        for service in [&state.search, &state.doc_lookup].into_iter().flatten() {
-            service.invalidate_stream(target);
-        }
-        state.label_fields.lock().unwrap().remove(target);
-        state.audit("delete_index", target, "").await;
+        forget_deleted_index(&state, target).await;
     }
     *state.stream_names.lock().unwrap() = None;
     Json(json!({"acknowledged": true})).into_response()
+}
+
+/// After an index was deleted (DELETE /{index}, or a `remove_index` alias
+/// action): this node forgets the stream now; peers within their 10s
+/// stream-cache TTLs (their queries see no published splits meanwhile,
+/// and their ingest workers rebind at the next flush).
+pub(crate) async fn forget_deleted_index(state: &AppState, index: &str) {
+    if let Some(pipeline) = &state.pipeline {
+        pipeline.forget_stream(index);
+    }
+    for service in [&state.search, &state.doc_lookup].into_iter().flatten() {
+        service.invalidate_stream(index);
+    }
+    state.label_fields.lock().unwrap().remove(index);
+    state.audit("delete_index", index, "").await;
+}
+
+/// The indices a single-target read names: an alias's indices, or the
+/// name itself.
+async fn concrete_indices(state: &AppState, name: &str) -> Result<Vec<String>, crate::alias_api::Reject> {
+    let aliases = state
+        .cached_aliases()
+        .await
+        .map_err(|e| Box::new(es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string())))?;
+    Ok(match aliases.get(name) {
+        Some(records) => records.iter().map(|r| r.index.clone()).collect(),
+        None => vec![name.to_string()],
+    })
 }
 
 /// ES-shaped settings block for a stream, including the `analysis`
@@ -1288,37 +1313,65 @@ fn insert_dynamic_property(properties: &mut Value, path: &str, spec: Value) {
     }
 }
 
-/// GET /{index}/_settings
+/// GET /{index}/_settings (an alias: each of its indices).
 pub async fn get_settings(State(state): State<AppState>, Path(index): Path<String>) -> Response {
-    match state.metastore.get_stream(&index).await {
-        Ok(stream) => Json(json!({ index: {"settings": settings_json(&stream)} })).into_response(),
-        Err(MetastoreError::StreamNotFound(_)) => index_not_found(&index),
-        Err(e) => es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
-    }
-}
-
-/// GET /{index} — settings + mappings (what stock clients call to
-/// discover an index).
-pub async fn get_index(State(state): State<AppState>, Path(index): Path<String>) -> Response {
-    match state.metastore.get_stream(&index).await {
-        Ok(stream) => {
-            let mappings = mappings_json(&state, &stream).await;
-            Json(json!({
-                index: {
-                    "aliases": {},
-                    "mappings": mappings,
-                    "settings": settings_json(&stream),
-                }
-            }))
-            .into_response()
+    let names = match concrete_indices(&state, &index).await {
+        Ok(names) => names,
+        Err(response) => return *response,
+    };
+    let mut out = serde_json::Map::new();
+    for name in names {
+        match state.metastore.get_stream(&name).await {
+            Ok(stream) => {
+                out.insert(name, json!({"settings": settings_json(&stream)}));
+            }
+            Err(MetastoreError::StreamNotFound(_)) => return index_not_found(&index),
+            Err(e) => return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
         }
-        Err(MetastoreError::StreamNotFound(_)) => index_not_found(&index),
-        Err(e) => es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
     }
+    Json(Value::Object(out)).into_response()
 }
 
-/// HEAD /{index} — 200 if the index exists, 404 otherwise.
+/// GET /{index} — aliases, settings and mappings (what stock clients call
+/// to discover an index). An alias: each of its indices.
+pub async fn get_index(State(state): State<AppState>, Path(index): Path<String>) -> Response {
+    let names = match concrete_indices(&state, &index).await {
+        Ok(names) => names,
+        Err(response) => return *response,
+    };
+    let aliases = match state.cached_aliases().await {
+        Ok(aliases) => aliases,
+        Err(e) => return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
+    };
+    let mut out = serde_json::Map::new();
+    for name in names {
+        match state.metastore.get_stream(&name).await {
+            Ok(stream) => {
+                let mappings = mappings_json(&state, &stream).await;
+                out.insert(
+                    name.clone(),
+                    json!({
+                        "aliases": crate::alias_api::index_aliases_json(&aliases, &name),
+                        "mappings": mappings,
+                        "settings": settings_json(&stream),
+                    }),
+                );
+            }
+            Err(MetastoreError::StreamNotFound(_)) => return index_not_found(&index),
+            Err(e) => return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
+        }
+    }
+    Json(Value::Object(out)).into_response()
+}
+
+/// HEAD /{index} — 200 if the index (or an alias of that name) exists,
+/// 404 otherwise.
 pub async fn head_index(State(state): State<AppState>, Path(index): Path<String>) -> Response {
+    match state.cached_aliases().await {
+        Ok(aliases) if aliases.get(&index).is_some() => return StatusCode::OK.into_response(),
+        Ok(_) => {}
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
     match state.metastore.get_stream(&index).await {
         Ok(_) => StatusCode::OK.into_response(),
         Err(MetastoreError::StreamNotFound(_)) => StatusCode::NOT_FOUND.into_response(),
@@ -1346,10 +1399,16 @@ pub async fn delete_metrics_index(
 }
 
 pub(crate) fn index_not_found(index: &str) -> Response {
-    es_error(
+    es_error_with(
         StatusCode::NOT_FOUND,
         "index_not_found_exception",
         &format!("no such index [{index}]"),
+        json!({
+            "index": index,
+            "index_uuid": "_na_",
+            "resource.id": index,
+            "resource.type": "index_or_alias",
+        }),
     )
 }
 
@@ -1395,18 +1454,19 @@ fn search_error_parts(err: &SearchError) -> (StatusCode, &'static str, String) {
 }
 
 pub(crate) fn es_error(status: StatusCode, error_type: &str, reason: &str) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "type": error_type,
-                "reason": reason,
-                "root_cause": [{"type": error_type, "reason": reason}],
-            },
-            "status": status.as_u16(),
-        })),
-    )
-        .into_response()
+    es_error_with(status, error_type, reason, json!({}))
+}
+
+/// [`es_error`] with OpenSearch's extra error metadata (`index`,
+/// `resource.id`, ...) on both the error and its root cause.
+pub(crate) fn es_error_with(status: StatusCode, error_type: &str, reason: &str, extra: Value) -> Response {
+    let mut cause = json!({"type": error_type, "reason": reason});
+    if let (Some(cause), Some(extra)) = (cause.as_object_mut(), extra.as_object()) {
+        cause.extend(extra.clone());
+    }
+    let mut error = cause.clone();
+    error["root_cause"] = json!([cause]);
+    (status, Json(json!({"error": error, "status": status.as_u16()}))).into_response()
 }
 
 #[cfg(test)]
@@ -1461,41 +1521,5 @@ mod tests {
                 "log.level": {"type": "text"},
             })
         );
-    }
-}
-
-#[cfg(test)]
-mod index_expression_tests {
-    use super::expand_index_expression;
-
-    fn expand(expression: &str) -> Vec<String> {
-        let all: Vec<String> = ["logs-a", "logs-b", "metrics", "rsearch-audit"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let parts: Vec<&str> = expression
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        expand_index_expression(&parts, &all)
-    }
-
-    #[test]
-    fn expands_like_opensearch() {
-        assert_eq!(expand(""), ["logs-a", "logs-b", "metrics", "rsearch-audit"]);
-        assert_eq!(expand("_all"), expand(""));
-        assert_eq!(expand("*"), expand(""));
-        assert_eq!(expand("logs-*"), ["logs-a", "logs-b"]);
-        assert_eq!(expand("metrics,logs-*"), ["metrics", "logs-a", "logs-b"]);
-        // Names are kept even when unknown (the search 404s on them).
-        assert_eq!(expand("nope,metrics"), ["nope", "metrics"]);
-        // A glob matching nothing contributes nothing.
-        assert!(expand("zzz*").is_empty());
-        // Exclusions remove what earlier entries matched; duplicates fold.
-        assert_eq!(expand("*,-logs-*"), ["metrics", "rsearch-audit"]);
-        assert_eq!(expand("logs-a,logs-*"), ["logs-a", "logs-b"]);
-        // A leading `-name` is a name, not an exclusion.
-        assert_eq!(expand("-odd"), ["-odd"]);
     }
 }

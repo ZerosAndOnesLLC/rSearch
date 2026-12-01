@@ -162,24 +162,7 @@ impl Identity {
 /// so a multi-tenant application can be scoped to a prefix it derives
 /// index names from instead of needing `*` or an up-front list.
 pub fn stream_glob_matches(pattern: &str, stream: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == stream;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let (first, last) = (parts[0], parts[parts.len() - 1]);
-    if !stream.starts_with(first) {
-        return false;
-    }
-    let mut rest = &stream[first.len()..];
-    // Middle pieces must appear in order; the final piece must end the
-    // name (and not overlap what the earlier pieces consumed).
-    for piece in &parts[1..parts.len() - 1] {
-        match rest.find(piece) {
-            Some(at) => rest = &rest[at + piece.len()..],
-            None => return false,
-        }
-    }
-    rest.ends_with(last) && rest.len() >= last.len()
+    rsearch_metastore::glob_matches(pattern, stream)
 }
 
 #[derive(Debug, PartialEq)]
@@ -242,6 +225,12 @@ fn classify(method: &str, path: &str) -> Action {
         }
 
         ("GET", ["_cat", ..]) | ("GET", ["_rsearch", "stats"]) => Action::Search(None),
+        // Alias reads (16.2). The all-index forms need global search
+        // access; alias writes fall through to admin.
+        ("GET" | "HEAD", ["_alias" | "_aliases", ..]) => Action::Search(None),
+        ("GET" | "HEAD", [index, "_alias" | "_aliases", ..]) if !index.starts_with('_') => {
+            Action::Search(Some(index.to_string()))
+        }
         // Prometheus scrape — same read level as stats; scrape configs
         // pass a session or API-key token as a bearer credential.
         ("GET", ["metrics"]) => Action::Search(None),
@@ -549,6 +538,12 @@ mod tests {
         assert_eq!(classify("HEAD", "/recs/_doc/1"), Action::Search(Some("recs".into())));
         assert_eq!(classify("GET", "/recs/_source/1"), Action::Search(Some("recs".into())));
         // Reserved top-level paths never fall into the index arms.
+        assert_eq!(classify("GET", "/_alias/x"), Action::Search(None));
+        assert_eq!(classify("HEAD", "/_aliases"), Action::Search(None));
+        assert_eq!(classify("GET", "/recs/_alias"), Action::Search(Some("recs".into())));
+        assert_eq!(classify("PUT", "/recs/_alias/x"), Action::Admin);
+        assert_eq!(classify("POST", "/_aliases"), Action::Admin);
+        assert_eq!(classify("DELETE", "/recs/_aliases/x"), Action::Admin);
         assert_eq!(classify("PUT", "/_rsearch"), Action::Admin);
         assert_eq!(classify("GET", "/_rsearch"), Action::Admin);
         assert_eq!(classify("GET", "/metrics"), Action::Search(None));

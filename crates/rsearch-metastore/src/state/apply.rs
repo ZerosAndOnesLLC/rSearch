@@ -2,6 +2,7 @@
 //! logical failure (`Reply::Err`) never leaves a partial change behind;
 //! `StoreError`s abort the whole write transaction.
 
+use super::apply_alias as alias;
 use super::apply_cluster as cluster;
 use super::apply_data as data;
 use super::command::{ApplyError, Command, Reply};
@@ -126,6 +127,7 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
             copy,
         } => cluster::create_routing_rule(txn, now, name, field, op, value, target_stream, *copy),
         Command::DeleteRoutingRule { name } => cluster::delete_routing_rule(txn, name),
+        Command::AliasActions { actions } => alias::alias_actions(txn, now, actions),
         Command::CreateScroll {
             id,
             stream,

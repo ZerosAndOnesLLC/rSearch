@@ -6,6 +6,7 @@
 //! with openraft across the control-role nodes and stored locally in redb
 //! on every node; no external database. See `docs/raft-metastore.md`.
 
+mod api_aliases;
 mod api_auth;
 mod api_cluster;
 mod api_misc;
@@ -27,6 +28,7 @@ pub use metastore::{LeadershipGuard, Metastore, MetastoreOptions};
 pub use raft::network::{PeerTransport, TransportError};
 pub use raft::node::RpcFailure;
 pub use types::{
+    AliasAction, AliasProps, AliasRecord, glob_matches,
     AlertRecord, ApiKeyRecord, NewSplit, NewTombstone, NodeRecord, ObjectLocation,
     RoutingRuleRecord, ScrollRecord, SplitRecord, SplitState, StreamMode, StreamRecord,
     StreamStats, StreamTombstoneStats, TombstoneRecord, UnderReplicatedKey, UserRecord,
