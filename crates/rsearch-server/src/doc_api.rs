@@ -65,6 +65,14 @@ async fn run_one(state: AppState, body: String, refresh: bool) -> Response {
         .as_u64()
         .and_then(|s| StatusCode::from_u16(s as u16).ok())
         .unwrap_or(StatusCode::OK);
+    // A failed item is reported in OpenSearch's error envelope, as the
+    // single-document APIs do.
+    if let Some(error) = item.get("error").and_then(Value::as_object) {
+        let mut error = error.clone();
+        let cause = Value::Object(error.clone());
+        error.insert("root_cause".to_string(), json!([cause]));
+        return (status, Json(json!({"error": error, "status": status.as_u16()}))).into_response();
+    }
     let mut body = item;
     if let Some(obj) = body.as_object_mut() {
         obj.remove("status");

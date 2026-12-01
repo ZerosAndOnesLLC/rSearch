@@ -58,6 +58,17 @@ pub enum MetastoreError {
         indices: Vec<String>,
     },
 
+    /// A request OpenSearch rejects, with its status and error type.
+    #[error("{reason}")]
+    Rejected {
+        /// HTTP status.
+        status: u16,
+        /// OpenSearch error type.
+        error_type: String,
+        /// Reason text.
+        reason: String,
+    },
+
     /// This node is not the metastore leader (for leader-only operations).
     #[error("not the metastore leader")]
     NotLeader,
@@ -103,6 +114,15 @@ impl From<crate::state::command::ApplyError> for MetastoreError {
             A::MultipleWriteIndices { alias, indices } => {
                 MetastoreError::MultipleWriteIndices { alias, indices }
             }
+            A::Rejected {
+                status,
+                error_type,
+                reason,
+            } => MetastoreError::Rejected {
+                status,
+                error_type,
+                reason,
+            },
             A::Fenced { proposed, appended } => MetastoreError::Fenced { proposed, appended },
         }
     }

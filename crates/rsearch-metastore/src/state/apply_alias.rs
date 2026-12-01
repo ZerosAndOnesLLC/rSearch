@@ -67,7 +67,7 @@ fn live_names<T: Txn>(txn: &T) -> StoreResult<BTreeSet<String>> {
 }
 
 /// OpenSearch's alias-name rules (`MetadataCreateIndexService`).
-pub(crate) fn validate_alias_name(name: &str) -> Result<(), String> {
+pub fn validate_alias_name(name: &str) -> Result<(), String> {
     const BAD: &[char] = &[' ', '"', '*', '\\', '<', '|', ',', '>', '/', '?'];
     if name.is_empty() {
         return Err("Invalid alias name []: must not be empty".to_string());

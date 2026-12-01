@@ -529,7 +529,7 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       `HEAD /_alias/{name}`, `/{index}/_alias`; aliases resolve in search,
       count, msearch, bulk/doc writes (write index), `_cat/aliases`. Raft
       table `aliases`.
-- [ ] 16.3 Index templates: `_index_template` (composable, priority,
+- [x] 16.3 Index templates: `_index_template` (composable, priority,
       `index_patterns`, `template.settings/mappings/aliases`, `composed_of`),
       `_component_template`, legacy `_template`; applied on create and
       auto-create; `_index_template/_simulate[_index]`; `_cat/templates`.

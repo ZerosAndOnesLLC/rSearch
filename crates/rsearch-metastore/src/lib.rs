@@ -13,6 +13,7 @@ mod api_misc;
 mod api_nodes;
 mod api_splits;
 mod api_streams;
+mod api_templates;
 mod api_tombstones;
 mod error;
 mod liveness;
@@ -20,6 +21,7 @@ mod metastore;
 pub mod offline;
 mod raft;
 mod state;
+mod templates;
 mod types;
 
 pub use api_cluster::{ClusterStatus, MetastoreMetrics};
@@ -27,6 +29,11 @@ pub use error::{MetastoreError, MetastoreResult};
 pub use metastore::{LeadershipGuard, Metastore, MetastoreOptions};
 pub use raft::network::{PeerTransport, TransportError};
 pub use raft::node::RpcFailure;
+pub use state::apply_alias::validate_alias_name;
+pub use templates::{
+    ComponentTemplate, Composed, IndexTemplate, LegacyTemplate, TemplateBody, TemplateSet, globs_intersect,
+    merge_mappings, merge_settings, normalize_settings, patterns_overlap,
+};
 pub use types::{
     AliasAction, AliasProps, AliasRecord, glob_matches,
     AlertRecord, ApiKeyRecord, NewSplit, NewTombstone, NodeRecord, ObjectLocation,

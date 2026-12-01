@@ -175,6 +175,19 @@ pub async fn execute_bulk(
     handle_bulk_local(state, default_index, body, refresh).await
 }
 
+/// An implicit index creation the metastore refused for a reason the
+/// client must see per item (OpenSearch's status, type and reason), as
+/// opposed to the metastore being unavailable.
+fn creation_refusal(e: &rsearch_metastore::MetastoreError) -> Option<(u16, &'static str, String)> {
+    use rsearch_metastore::MetastoreError as M;
+    match e {
+        M::MultipleWriteIndices { .. } => Some((500, "illegal_state_exception", e.to_string())),
+        M::InvalidAliasName(_) => Some((400, "invalid_alias_name_exception", e.to_string())),
+        M::IndexNameIsAlias(_) => Some((400, "invalid_index_name_exception", e.to_string())),
+        _ => None,
+    }
+}
+
 /// Reason given when `delete`/`update` hit a log-mode stream.
 fn log_mode_reason(action: &str, stream: &str) -> String {
     format!(
@@ -431,14 +444,21 @@ async fn handle_bulk_local(
     // always has); delete/update against a stream that doesn't exist is a
     // 404 like ES, not an implicit creation.
     let mut infos: HashMap<String, StreamInfo> = HashMap::new();
+    // Streams whose implicit creation was refused (an index template's
+    // alias breaks the alias rules): (status, error type, reason).
+    let mut refused: HashMap<String, (u16, &'static str, String)> = HashMap::new();
     async fn resolve_info(
         pipeline: &rsearch_ingest::IngestPipeline,
         infos: &mut HashMap<String, StreamInfo>,
+        refused: &mut HashMap<String, (u16, &'static str, String)>,
         stream: &str,
         create: Option<StreamMode>,
     ) -> Result<Option<StreamInfo>, Response> {
         if let Some(info) = infos.get(stream) {
             return Ok(Some(*info));
+        }
+        if refused.contains_key(stream) {
+            return Ok(None);
         }
         let resolved = match create {
             Some(mode) => pipeline.stream_info_creating(stream, mode).await.map(Some),
@@ -450,6 +470,12 @@ async fn handle_bulk_local(
                 Ok(Some(info))
             }
             Ok(None) => Ok(None),
+            Err(rsearch_ingest::IngestError::Metastore(e)) if creation_refusal(&e).is_some() => {
+                if let Some(refusal) = creation_refusal(&e) {
+                    refused.insert(stream.to_string(), refusal);
+                }
+                Ok(None)
+            }
             Err(e) => Err(error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("metastore unavailable: {e}"),
@@ -489,8 +515,22 @@ async fn handle_bulk_local(
             rsearch_common::config::auto_create_allows(&state.auto_create_index, &item.stream);
         let create = (matches!(item.action, BulkAction::Index | BulkAction::Create) && auto_create)
             .then(|| create_mode.get(&item.stream).copied().unwrap_or(StreamMode::Log));
-        match resolve_info(&pipeline, &mut infos, &item.stream, create).await? {
+        match resolve_info(&pipeline, &mut infos, &mut refused, &item.stream, create).await? {
             Some(_) => kept.push((position, item)),
+            None if refused.contains_key(&item.stream) => {
+                let (status, error_type, reason) = &refused[&item.stream];
+                results.push(ItemResult {
+                    position,
+                    body: item_err(
+                        item.action.as_str(),
+                        &item.stream,
+                        Some(&item.doc_id),
+                        *status,
+                        error_type,
+                        reason,
+                    ),
+                })
+            }
             None => {
                 let reason = if auto_create {
                     format!("no such index [{}]", item.stream)
@@ -765,7 +805,13 @@ async fn handle_bulk_local(
     // request; resolve those too.
     for plan in &planned {
         for stream in &plan.routes {
-            resolve_info(&pipeline, &mut infos, stream, Some(StreamMode::Log)).await?;
+            resolve_info(&pipeline, &mut infos, &mut refused, stream, Some(StreamMode::Log)).await?;
+            if let Some((status, _, reason)) = refused.get(stream) {
+                return Err(error_response(
+                    StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    &format!("routing target [{stream}] cannot be created: {reason}"),
+                ));
+            }
         }
     }
 

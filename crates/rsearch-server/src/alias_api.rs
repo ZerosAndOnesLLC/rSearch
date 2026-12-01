@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use rsearch_metastore::{AliasAction, AliasProps, MetastoreError, glob_matches};
 
 use crate::aliases::AliasMap;
+use crate::cat_api::CatParams;
 use crate::search_api::{es_error, es_error_with, index_not_found};
 use crate::state::AppState;
 
@@ -125,16 +126,16 @@ fn opt_bool(v: &Value, field: &str) -> Result<bool, Reject> {
 /// The parts of one alias definition (an `add` action body, or the body
 /// of `PUT /{index}/_alias/{name}`).
 #[derive(Default)]
-struct Definition {
-    indices: Vec<String>,
-    aliases: Vec<String>,
-    props: AliasProps,
-    must_exist: Option<bool>,
+pub(crate) struct Definition {
+    pub(crate) indices: Vec<String>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) props: AliasProps,
+    pub(crate) must_exist: Option<bool>,
 }
 
 /// Parse an alias definition object. `allow` names the fields beyond
 /// the index/alias ones that this context accepts.
-fn parse_definition(body: &Value, context: &str, allow: &[&str]) -> Result<Definition, Reject> {
+pub(crate) fn parse_definition(body: &Value, context: &str, allow: &[&str]) -> Result<Definition, Reject> {
     let Some(map) = body.as_object() else {
         return Err(parse_reject(&format!("[{context}] must be an object")));
     };
@@ -180,7 +181,7 @@ fn parse_definition(body: &Value, context: &str, allow: &[&str]) -> Result<Defin
     Ok(def)
 }
 
-const ADD_FIELDS: &[&str] = &[
+pub(crate) const ADD_FIELDS: &[&str] = &[
     "filter",
     "routing",
     "index_routing",
@@ -189,26 +190,25 @@ const ADD_FIELDS: &[&str] = &[
     "is_hidden",
 ];
 
-/// The `aliases` section of `PUT /{index}` (`{name: {definition}}`) as
-/// add actions on the new index.
-pub(crate) fn create_index_alias_actions(index: &str, aliases: &Value) -> Result<Vec<AliasAction>, Reject> {
+/// An `aliases` section (`{name: {definition}}`), as in `PUT /{index}`
+/// and templates. Names are checked against OpenSearch's alias rules.
+pub(crate) fn parse_alias_map(aliases: &Value) -> Result<BTreeMap<String, AliasProps>, Reject> {
     let Some(map) = aliases.as_object() else {
         return Err(parse_reject("[aliases] must be an object"));
     };
-    let mut actions = Vec::with_capacity(map.len());
+    let mut out = BTreeMap::new();
     for (name, body) in map {
         let body = if body.is_null() { json!({}) } else { body.clone() };
         let def = parse_definition(&body, name, ADD_FIELDS)?;
         if !def.indices.is_empty() || !def.aliases.is_empty() {
             return Err(parse_reject(&format!("[{name}] unknown field [index]")));
         }
-        actions.push(AliasAction::Add {
-            indices: vec![index.to_string()],
-            aliases: vec![name.clone()],
-            props: def.props,
-        });
+        if let Err(reason) = rsearch_metastore::validate_alias_name(name) {
+            return Err(es_reject(StatusCode::BAD_REQUEST, "invalid_alias_name_exception", &reason));
+        }
+        out.insert(name.clone(), def.props);
     }
-    Ok(actions)
+    Ok(out)
 }
 
 /// Replace alias names in an index list with their indices (OpenSearch
@@ -461,7 +461,7 @@ fn require_targets(def: &Definition, needs_alias: bool) -> Option<Response> {
 // ---- reads ----
 
 /// The alias metadata object for one (alias, index), OpenSearch-shaped.
-fn alias_body(props: &AliasProps) -> Value {
+pub(crate) fn alias_body(props: &AliasProps) -> Value {
     let mut out = Map::new();
     if let Some(filter) = &props.filter {
         out.insert("filter".into(), filter.clone());
@@ -619,13 +619,6 @@ pub async fn get_index_alias(
 
 // ---- _cat/aliases ----
 
-#[derive(serde::Deserialize, Default)]
-pub struct CatParams {
-    format: Option<String>,
-    v: Option<String>,
-    h: Option<String>,
-}
-
 const CAT_COLUMNS: &[&str] = &[
     "alias",
     "index",
@@ -634,10 +627,6 @@ const CAT_COLUMNS: &[&str] = &[
     "routing.search",
     "is_write_index",
 ];
-
-fn cat_flag(v: &Option<String>) -> bool {
-    v.as_deref().is_some_and(|v| v.is_empty() || v == "true")
-}
 
 /// GET /_cat/aliases
 pub async fn cat_aliases(state: State<AppState>, params: Query<CatParams>) -> Response {
@@ -659,21 +648,10 @@ async fn cat_aliases_inner(state: AppState, names: Option<&str>, params: CatPara
         Err(e) => return alias_error(e),
     };
     let patterns: Option<Vec<String>> = names.map(split_list);
-    let columns: Vec<&str> = match params.h.as_deref() {
-        Some(h) if !h.is_empty() => {
-            let wanted = split_list(h);
-            CAT_COLUMNS
-                .iter()
-                .copied()
-                .filter(|c| wanted.iter().any(|w| glob_matches(w, c)))
-                .collect()
-        }
-        _ => CAT_COLUMNS.to_vec(),
-    };
-    let dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
+    let dash = |v: Option<String>| Some(v.unwrap_or_else(|| "-".to_string()));
     let mut records: Vec<_> = aliases.records().collect();
     records.sort_by(|a, b| (&a.index, &a.alias).cmp(&(&b.index, &b.alias)));
-    let rows: Vec<Vec<String>> = records
+    let rows: Vec<Vec<Option<String>>> = records
         .into_iter()
         .filter(|r| {
             patterns
@@ -681,54 +659,15 @@ async fn cat_aliases_inner(state: AppState, names: Option<&str>, params: CatPara
                 .is_none_or(|ps| ps.iter().any(|p| glob_matches(p, &r.alias)))
         })
         .map(|r| {
-            columns
-                .iter()
-                .map(|c| match *c {
-                    "alias" => r.alias.clone(),
-                    "index" => r.index.clone(),
-                    "filter" => if r.props.filter.is_some() { "*".into() } else { "-".into() },
-                    "routing.index" => dash(r.props.index_routing.clone()),
-                    "routing.search" => dash(r.props.search_routing.clone()),
-                    _ => dash(r.props.is_write_index.map(|w| w.to_string())),
-                })
-                .collect()
+            vec![
+                Some(r.alias.clone()),
+                Some(r.index.clone()),
+                Some(if r.props.filter.is_some() { "*" } else { "-" }.to_string()),
+                dash(r.props.index_routing.clone()),
+                dash(r.props.search_routing.clone()),
+                dash(r.props.is_write_index.map(|w| w.to_string())),
+            ]
         })
         .collect();
-    if params.format.as_deref() == Some("json") {
-        let out: Vec<Value> = rows
-            .iter()
-            .map(|row| {
-                let obj: Map<String, Value> = columns
-                    .iter()
-                    .zip(row)
-                    .map(|(c, v)| (c.to_string(), json!(v)))
-                    .collect();
-                Value::Object(obj)
-            })
-            .collect();
-        return Json(out).into_response();
-    }
-    let mut table: Vec<Vec<String>> = Vec::with_capacity(rows.len() + 1);
-    if cat_flag(&params.v) {
-        table.push(columns.iter().map(|c| c.to_string()).collect());
-    }
-    table.extend(rows);
-    let widths: Vec<usize> = (0..columns.len())
-        .map(|i| table.iter().map(|r| r[i].len()).max().unwrap_or(0))
-        .collect();
-    let mut text = String::new();
-    for row in &table {
-        let line: Vec<String> = row
-            .iter()
-            .zip(&widths)
-            .map(|(v, w)| format!("{v:<w$}"))
-            .collect();
-        text.push_str(line.join(" ").trim_end());
-        text.push('\n');
-    }
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=UTF-8")],
-        text,
-    )
-        .into_response()
+    crate::cat_api::render(CAT_COLUMNS, rows, &params)
 }

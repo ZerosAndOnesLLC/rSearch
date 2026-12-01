@@ -589,3 +589,150 @@ mod aliases {
         assert!(f.store.read(|t| read::get_stream(t, "al-b")).unwrap().is_none());
     }
 }
+
+mod templates {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::state::apply_template::TemplateKind;
+    use crate::templates::{ComponentTemplate, IndexTemplate, TemplateBody};
+    use crate::types::AliasProps;
+    use serde_json::json;
+
+    fn body(mapping: serde_json::Value, aliases: &[(&str, bool)], mode: Option<&str>) -> TemplateBody {
+        TemplateBody {
+            settings: mode.map(|m| json!({"index": {"mode": m}})),
+            mappings: Some(mapping.clone()),
+            canonical_mappings: Some(mapping),
+            aliases: Some(
+                aliases
+                    .iter()
+                    .map(|(a, w)| {
+                        (
+                            a.to_string(),
+                            AliasProps {
+                                is_write_index: w.then_some(true),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn put(f: &Fixture, name: &str, t: IndexTemplate) -> Reply {
+        f.run(0, Command::PutIndexTemplate { name: name.into(), template: t, create: false })
+    }
+
+    fn rejected(r: &Reply) -> Option<(u16, String)> {
+        match r {
+            Reply::Err(ApplyError::Rejected { status, reason, .. }) => Some((*status, reason.clone())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn auto_create_applies_the_matching_template() {
+        let f = fixture();
+        let r = f.run(
+            0,
+            Command::PutComponentTemplate {
+                name: "c".into(),
+                template: ComponentTemplate {
+                    template: body(json!({"properties": {"a": {"type": "keyword"}}}), &[], None),
+                    ..Default::default()
+                },
+                create: false,
+            },
+        );
+        assert!(matches!(r, Reply::Unit), "{r:?}");
+        let t = IndexTemplate {
+            index_patterns: vec!["t-*".into()],
+            composed_of: vec!["c".into()],
+            template: Some(body(json!({"properties": {"b": {"type": "long"}}}), &[("ta", true)], Some("document"))),
+            ..Default::default()
+        };
+        assert!(matches!(put(&f, "tp", t), Reply::Unit));
+        let Reply::Stream(row) = f.run(0, Command::EnsureStream { name: "t-1".into(), mode: Some(StreamMode::Log) }) else {
+            panic!()
+        };
+        assert_eq!(row.mode, "document");
+        assert_eq!(row.mapping, json!({"properties": {"a": {"type": "keyword"}, "b": {"type": "long"}}}));
+        let aliases = f.store.read(super::super::apply_alias::all_aliases).unwrap();
+        assert!(aliases.contains_key(&("ta".to_string(), "t-1".to_string())));
+        // A second match would give `ta` two write indices: the creation
+        // fails as a whole, as in OpenSearch.
+        let r = f.run(0, Command::EnsureStream { name: "t-2".into(), mode: None });
+        assert!(matches!(r, Reply::Err(ApplyError::MultipleWriteIndices { .. })), "{r:?}");
+        assert!(f.store.read(|t| read::get_stream(t, "t-2")).unwrap().is_none());
+        // Non-matching names are untouched.
+        let Reply::Stream(row) = f.run(0, Command::EnsureStream { name: "other".into(), mode: None }) else {
+            panic!()
+        };
+        assert_eq!((row.mode.as_str(), row.mapping), ("log", json!({})));
+    }
+
+    #[test]
+    fn template_rules() {
+        let f = fixture();
+        let missing = IndexTemplate {
+            index_patterns: vec!["a*".into()],
+            composed_of: vec!["nope".into()],
+            ..Default::default()
+        };
+        assert_eq!(rejected(&put(&f, "m", missing)).unwrap().0, 400);
+        let a = IndexTemplate {
+            index_patterns: vec!["a*".into()],
+            priority: Some(5),
+            ..Default::default()
+        };
+        assert!(matches!(put(&f, "a", a.clone()), Reply::Unit));
+        // Same priority, overlapping patterns: refused; replacing itself is fine.
+        let b = IndexTemplate {
+            index_patterns: vec!["ab*".into()],
+            priority: Some(5),
+            ..Default::default()
+        };
+        assert!(rejected(&put(&f, "b", b)).unwrap().1.contains("same priority [5]"));
+        assert!(matches!(put(&f, "a", a.clone()), Reply::Unit));
+        let r = f.run(0, Command::PutIndexTemplate { name: "a".into(), template: a, create: true });
+        assert_eq!(rejected(&r).unwrap().1, "index template [a] already exists");
+        // A component in use cannot be deleted.
+        f.run(0, Command::PutComponentTemplate { name: "c".into(), template: Default::default(), create: false });
+        put(
+            &f,
+            "u",
+            IndexTemplate {
+                index_patterns: vec!["u*".into()],
+                composed_of: vec!["c".into()],
+                ..Default::default()
+            },
+        );
+        let r = f.run(0, Command::DeleteTemplates { kind: TemplateKind::Component, pattern: "c".into() });
+        assert!(rejected(&r).unwrap().1.contains("still in use by index templates [u]"));
+        let r = f.run(0, Command::DeleteTemplates { kind: TemplateKind::Index, pattern: "*".into() });
+        assert!(matches!(&r, Reply::Names(n) if n.len() == 2), "{r:?}");
+        let r = f.run(0, Command::DeleteTemplates { kind: TemplateKind::Index, pattern: "a".into() });
+        assert_eq!(rejected(&r).unwrap(), (404, "index_template [a] missing".to_string()));
+    }
+
+    #[test]
+    fn create_index_is_all_or_nothing() {
+        let f = fixture();
+        f.stream("taken");
+        let mut aliases = BTreeMap::new();
+        aliases.insert("taken".to_string(), AliasProps::default());
+        let r = f.run(
+            0,
+            Command::CreateIndex { name: "n".into(), mode: StreamMode::Document, mapping: None, aliases },
+        );
+        assert!(matches!(r, Reply::Err(ApplyError::InvalidAliasName(_))), "{r:?}");
+        assert!(f.store.read(|t| read::get_stream(t, "n")).unwrap().is_none());
+        let r = f.run(
+            0,
+            Command::CreateIndex { name: "taken".into(), mode: StreamMode::Document, mapping: None, aliases: BTreeMap::new() },
+        );
+        assert!(matches!(r, Reply::StreamCreated(_, false)), "{r:?}");
+    }
+}

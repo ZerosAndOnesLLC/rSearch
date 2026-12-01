@@ -84,6 +84,7 @@ strings), so range scans give the ordering SQL used to provide.
 | `alerts` / `alerts_by_name` | id / name | the existing alert columns |
 | `routing_rules` / `routing_rules_by_name` | id / name | the existing rule columns |
 | `aliases` / `aliases_by_index` | (alias, index) / (index, alias) | filter, index_routing, search_routing, is_write_index, is_hidden |
+| `index_templates` / `component_templates` / `legacy_templates` | name | the template (settings normalized, mappings as sent plus rSearch's canonical form, aliases) |
 | `counters` | name | next ids (stream, split, user, api_key, alert, routing_rule, tombstone seq) |
 | `stats_stream` | stream_id | split count/docs/bytes by state, tombstone count, max seq |
 | `stats_node_bytes` | node_id | held bytes |
@@ -94,6 +95,11 @@ Scroll contexts live in `scrolls` (+ `scrolls_by_expiry`); see "Scrolls".
 
 Cascades and constraints are enforced in apply:
 - deleting a stream removes its splits, tombstones and aliases;
+- creating a stream applies the matching index templates (mapping, aliases,
+  `index.mode`) in the same command, so every creation path — `PUT /{index}`
+  (`CreateIndex`, with the body already composed in) and implicit creation
+  by writes (`EnsureStream`) — gets them atomically; a template change bumps
+  an in-memory template generation nodes key their template cache by;
 - an index and an alias cannot share a name; an alias has at most one
   write index; one `POST /_aliases` request is one command, applied
   atomically (an in-memory alias generation counter, bumped after every

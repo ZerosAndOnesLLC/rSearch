@@ -930,12 +930,16 @@ pub async fn put_mapping(
 
 /// An `IndexMapping` rejection as the ES-shaped error OpenSearch returns
 /// for it.
-fn mapping_error(error: &rsearch_index::IndexError) -> Response {
-    let error_type = match error {
+pub(crate) fn mapping_error(error: &rsearch_index::IndexError) -> Response {
+    es_error(StatusCode::BAD_REQUEST, mapping_error_type(error), &error.to_string())
+}
+
+/// The OpenSearch error type of a rejected mapping.
+pub(crate) fn mapping_error_type(error: &rsearch_index::IndexError) -> &'static str {
+    match error {
         rsearch_index::IndexError::IllegalArgument(_) => "illegal_argument_exception",
         _ => "mapper_parsing_exception",
-    };
-    es_error(StatusCode::BAD_REQUEST, error_type, &error.to_string())
+    }
 }
 
 /// One parsed field declaration rendered back into the ES mapping shape.
@@ -990,9 +994,41 @@ pub async fn put_index(
             return es_error(StatusCode::BAD_REQUEST, "illegal_argument_exception", &reason);
         }
     };
-    // Validate before storing, and store the canonical form: the mapping
-    // with its `normalizer` chains resolved from `settings.analysis`, so
-    // every split carries the analysis it was written with (issue #85).
+    // A new index starts from the matching index templates with the body
+    // laid over them, created with its mapping and aliases in one step.
+    match state.metastore.get_stream(&index).await {
+        Ok(_) => {}
+        Err(MetastoreError::StreamNotFound(_)) => {
+            let plan = match crate::template_api::plan_create(&state, &index, &body_json, mode).await {
+                Ok(plan) => plan,
+                Err(response) => return *response,
+            };
+            match state
+                .metastore
+                .create_index(&index, plan.mode, plan.mapping, plan.aliases)
+                .await
+            {
+                Ok((_, true)) => {
+                    // This node's glob expansion sees the new index at once.
+                    *state.stream_names.lock().unwrap() = None;
+                    return Json(json!({
+                        "acknowledged": true,
+                        "shards_acknowledged": true,
+                        "index": index,
+                    }))
+                    .into_response();
+                }
+                // Created concurrently: update it as an existing index.
+                Ok((_, false)) => {}
+                Err(e) => return put_index_error(&index, e),
+            }
+        }
+        Err(e) => return put_index_error(&index, e),
+    }
+    // An existing index: validate before storing, and store the canonical
+    // form: the mapping with its `normalizer` chains resolved from
+    // `settings.analysis`, so every split carries the analysis it was
+    // written with (issue #85).
     let mapping = match body_json.get("mappings") {
         Some(mappings) => {
             match rsearch_index::IndexMapping::from_request(mappings, body_json.get("settings")) {
@@ -1002,12 +1038,17 @@ pub async fn put_index(
         }
         None => None,
     };
-    // `aliases` are validated before the index is created, and added
-    // right after it (OpenSearch creates both at once).
-    let alias_actions = match body_json.get("aliases") {
+    let alias_actions: Vec<rsearch_metastore::AliasAction> = match body_json.get("aliases") {
         None => Vec::new(),
-        Some(aliases) => match crate::alias_api::create_index_alias_actions(&index, aliases) {
-            Ok(actions) => actions,
+        Some(aliases) => match crate::alias_api::parse_alias_map(aliases) {
+            Ok(map) => map
+                .into_iter()
+                .map(|(alias, props)| rsearch_metastore::AliasAction::Add {
+                    indices: vec![index.clone()],
+                    aliases: vec![alias],
+                    props,
+                })
+                .collect(),
             Err(response) => return *response,
         },
     };
@@ -1050,21 +1091,27 @@ pub async fn put_index(
             "index": index,
         }))
         .into_response(),
-        Err(MetastoreError::StreamModeFixed(_)) => es_error(
+        Err(e) => put_index_error(&index, e),
+    }
+}
+
+fn put_index_error(index: &str, e: MetastoreError) -> Response {
+    match e {
+        MetastoreError::StreamModeFixed(_) => es_error(
             StatusCode::CONFLICT,
             "illegal_argument_exception",
             &format!("index [{index}] already holds data; its mode cannot be changed"),
         ),
-        Err(e @ MetastoreError::IndexNameIsAlias(_)) => es_error_with(
+        e @ MetastoreError::IndexNameIsAlias(_) => es_error_with(
             StatusCode::BAD_REQUEST,
             "invalid_index_name_exception",
             &e.to_string(),
             json!({"index": index, "index_uuid": "_na_"}),
         ),
-        Err(e @ (MetastoreError::InvalidAliasName(_)
+        e @ (MetastoreError::InvalidAliasName(_)
         | MetastoreError::MultipleWriteIndices { .. }
-        | MetastoreError::Invalid(_))) => crate::alias_api::alias_error(e),
-        Err(e) => es_error(
+        | MetastoreError::Invalid(_)) => crate::alias_api::alias_error(e),
+        e => es_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             &e.to_string(),

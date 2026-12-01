@@ -228,6 +228,10 @@ fn classify(method: &str, path: &str) -> Action {
         // Alias reads (16.2). The all-index forms need global search
         // access; alias writes fall through to admin.
         ("GET" | "HEAD", ["_alias" | "_aliases", ..]) => Action::Search(None),
+        // Template reads (16.3); writes and _simulate fall through to admin.
+        ("GET" | "HEAD", ["_index_template" | "_component_template" | "_template", ..]) => {
+            Action::Search(None)
+        }
         ("GET" | "HEAD", [index, "_alias" | "_aliases", ..]) if !index.starts_with('_') => {
             Action::Search(Some(index.to_string()))
         }
@@ -544,6 +548,10 @@ mod tests {
         assert_eq!(classify("PUT", "/recs/_alias/x"), Action::Admin);
         assert_eq!(classify("POST", "/_aliases"), Action::Admin);
         assert_eq!(classify("DELETE", "/recs/_aliases/x"), Action::Admin);
+        assert_eq!(classify("GET", "/_index_template/t"), Action::Search(None));
+        assert_eq!(classify("HEAD", "/_template/t"), Action::Search(None));
+        assert_eq!(classify("PUT", "/_component_template/t"), Action::Admin);
+        assert_eq!(classify("POST", "/_index_template/_simulate_index/x"), Action::Admin);
         assert_eq!(classify("PUT", "/_rsearch"), Action::Admin);
         assert_eq!(classify("GET", "/_rsearch"), Action::Admin);
         assert_eq!(classify("GET", "/metrics"), Action::Search(None));

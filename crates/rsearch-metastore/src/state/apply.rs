@@ -5,6 +5,7 @@
 use super::apply_alias as alias;
 use super::apply_cluster as cluster;
 use super::apply_data as data;
+use super::apply_template as template;
 use super::command::{ApplyError, Command, Reply};
 use super::txn::{StoreResult, TxnMut};
 
@@ -128,6 +129,22 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
         } => cluster::create_routing_rule(txn, now, name, field, op, value, target_stream, *copy),
         Command::DeleteRoutingRule { name } => cluster::delete_routing_rule(txn, name),
         Command::AliasActions { actions } => alias::alias_actions(txn, now, actions),
+        Command::CreateIndex {
+            name,
+            mode,
+            mapping,
+            aliases,
+        } => template::create_index(txn, now, name, *mode, mapping.as_ref(), aliases),
+        Command::PutIndexTemplate { name, template: t, create } => {
+            template::put_index_template(txn, name, t, *create)
+        }
+        Command::PutComponentTemplate { name, template: t, create } => {
+            template::put_component_template(txn, name, t, *create)
+        }
+        Command::PutLegacyTemplate { name, template: t, create } => {
+            template::put_legacy_template(txn, name, t, *create)
+        }
+        Command::DeleteTemplates { kind, pattern } => template::delete_templates(txn, *kind, pattern),
         Command::CreateScroll {
             id,
             stream,

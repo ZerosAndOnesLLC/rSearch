@@ -47,23 +47,33 @@ pub(crate) fn ensure_stream<T: TxnMut>(
         put_stream(txn, &row)?;
         return Ok(Reply::Stream(row));
     }
-    if super::apply_alias::alias_exists(txn, name)? {
-        return fail(ApplyError::IndexNameIsAlias(name.to_string()));
-    }
+    // A new stream: matching index templates decide its mapping, aliases
+    // and (via `index.mode`) its mode.
+    super::apply_template::create_from_templates(txn, now, name, mode)
+}
+
+/// Insert a new live stream row. The caller checked the name is free.
+pub(crate) fn create_stream_row<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    name: &str,
+    mode: StreamMode,
+    mapping: Option<serde_json::Value>,
+) -> StoreResult<StreamRow> {
     let id = next_id(txn, "stream")?;
     let row = StreamRow {
         id,
         name: name.to_string(),
-        mapping: serde_json::json!({}),
+        mapping: mapping.unwrap_or_else(|| serde_json::json!({})),
         retention_hours: None,
-        mode: mode.unwrap_or(StreamMode::Log).as_str().to_string(),
+        mode: mode.as_str().to_string(),
         created_ms: now,
         updated_ms: now,
         deleted_ms: None,
     };
     put_stream(txn, &row)?;
     txn.put_raw(STREAMS_BY_NAME, &k_str(name), &id.to_be_bytes())?;
-    Ok(Reply::Stream(row))
+    Ok(row)
 }
 
 pub(crate) fn update_stream_mapping<T: TxnMut>(

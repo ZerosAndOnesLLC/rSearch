@@ -180,13 +180,26 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             return Ok(());
         }
         let store = self.store.clone();
-        let touches_aliases = batch.iter().any(|(entry, _)| {
+        let touches = |pred: fn(&Command) -> bool| {
+            batch.iter().any(|(entry, _)| matches!(&entry.payload, EntryPayload::Normal(req) if pred(&req.cmd)))
+        };
+        // Stream creation can add aliases (templates, PUT /{index} bodies).
+        let touches_aliases = touches(|c| {
             matches!(
-                &entry.payload,
-                EntryPayload::Normal(req) if matches!(
-                    req.cmd,
-                    Command::AliasActions { .. } | Command::RetireStream { .. }
-                )
+                c,
+                Command::AliasActions { .. }
+                    | Command::RetireStream { .. }
+                    | Command::EnsureStream { .. }
+                    | Command::CreateIndex { .. }
+            )
+        });
+        let touches_templates = touches(|c| {
+            matches!(
+                c,
+                Command::PutIndexTemplate { .. }
+                    | Command::PutComponentTemplate { .. }
+                    | Command::PutLegacyTemplate { .. }
+                    | Command::DeleteTemplates { .. }
             )
         });
         let (batch, replies) = tokio::task::spawn_blocking(move || {
@@ -229,9 +242,12 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         })
         .await
         .map_err(io_err)??;
+        // Committed: readers caching these re-read them.
         if touches_aliases {
-            // Committed: readers caching the alias map re-read it.
             self.store.bump_alias_generation();
+        }
+        if touches_templates {
+            self.store.bump_template_generation();
         }
         for ((_, responder), reply) in batch.into_iter().zip(replies) {
             if let Some(r) = responder {

@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::rows::{AlertRow, ApiKeyRow, RoutingRuleRow, StreamRow, UserRow};
-use crate::types::{AliasAction, StreamMode};
+use super::apply_template::TemplateKind;
+use crate::templates::{ComponentTemplate, IndexTemplate, LegacyTemplate};
+use crate::types::{AliasAction, AliasProps, StreamMode};
 
 /// A Raft log payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +185,23 @@ pub(crate) enum Command {
     },
     DeleteRoutingRule { name: String },
 
+    /// Create a stream with everything `PUT /{index}` resolved (templates
+    /// already composed in): replies `StreamCreated(row, false)` for an
+    /// existing stream, unchanged.
+    CreateIndex {
+        name: String,
+        mode: StreamMode,
+        mapping: Option<serde_json::Value>,
+        aliases: std::collections::BTreeMap<String, AliasProps>,
+    },
+
+    // ---- templates ----
+    PutIndexTemplate { name: String, template: IndexTemplate, create: bool },
+    PutComponentTemplate { name: String, template: ComponentTemplate, create: bool },
+    PutLegacyTemplate { name: String, template: LegacyTemplate, create: bool },
+    /// Delete every template of `kind` matching `pattern`; replies the names.
+    DeleteTemplates { kind: TemplateKind, pattern: String },
+
     // ---- aliases ----
     /// One `POST /_aliases` request: every action applies, or none.
     /// Replies the names of indices a `remove_index` deleted.
@@ -245,6 +264,11 @@ impl Command {
             Command::CreateRoutingRule { .. } => "create_routing_rule",
             Command::DeleteRoutingRule { .. } => "delete_routing_rule",
             Command::AliasActions { .. } => "alias_actions",
+            Command::CreateIndex { .. } => "create_index",
+            Command::PutIndexTemplate { .. } => "put_index_template",
+            Command::PutComponentTemplate { .. } => "put_component_template",
+            Command::PutLegacyTemplate { .. } => "put_legacy_template",
+            Command::DeleteTemplates { .. } => "delete_templates",
             Command::CreateScroll { .. } => "create_scroll",
             Command::AdvanceScroll { .. } => "advance_scroll",
             Command::DeleteScrolls { .. } => "delete_scrolls",
@@ -292,6 +316,16 @@ pub(crate) enum ApplyError {
         /// Its would-be write indices.
         indices: Vec<String>,
     },
+    /// A request OpenSearch rejects, with its status and error type.
+    #[error("{reason}")]
+    Rejected {
+        /// HTTP status.
+        status: u16,
+        /// OpenSearch error type.
+        error_type: String,
+        /// Reason text.
+        reason: String,
+    },
     /// Proposed under a leadership term that is no longer current.
     #[error("fenced: proposed in term {proposed}, appended in term {appended}")]
     Fenced {
@@ -318,6 +352,8 @@ pub(crate) enum Reply {
     Rule(RoutingRuleRow),
     Inserted(Vec<Option<bool>>),
     Names(Vec<String>),
+    /// A stream, and whether this command created it.
+    StreamCreated(StreamRow, bool),
     Err(ApplyError),
 }
 
