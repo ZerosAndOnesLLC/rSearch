@@ -32,7 +32,8 @@ pub use raft::node::RpcFailure;
 pub use state::apply_alias::validate_alias_name;
 pub use templates::{
     ComponentTemplate, Composed, IndexTemplate, LegacyTemplate, TemplateBody, TemplateSet, globs_intersect,
-    merge_mappings, merge_settings, normalize_settings, patterns_overlap,
+    flat_settings, merge_mappings, merge_settings, nest_settings, normalize_settings, patterns_overlap,
+    STORED_SETTINGS, stored_settings,
 };
 pub use types::{
     AliasAction, AliasProps, AliasRecord, glob_matches,

@@ -236,6 +236,7 @@ pub(crate) fn create_index<T: TxnMut>(
     mode: StreamMode,
     mapping: Option<&serde_json::Value>,
     aliases: &BTreeMap<String, AliasProps>,
+    settings: &BTreeMap<String, serde_json::Value>,
 ) -> StoreResult<Reply> {
     if let Some(row) = live_stream(txn, name)? {
         return Ok(Reply::StreamCreated(row, false));
@@ -247,7 +248,11 @@ pub(crate) fn create_index<T: TxnMut>(
         Ok(rows) => rows,
         Err(e) => return fail(e),
     };
-    let row = create_stream_row(txn, now, name, mode, mapping.cloned())?;
+    let mut row = create_stream_row(txn, now, name, mode, mapping.cloned())?;
+    if !settings.is_empty() {
+        row.settings = settings.clone();
+        super::apply_data::put_stream(txn, &row)?;
+    }
     for (alias, alias_row) in rows {
         txn.put(ALIASES, &k_alias(&alias, name), &alias_row)?;
         txn.mark(ALIASES_BY_INDEX, &k_alias_by_index(name, &alias))?;
@@ -271,11 +276,15 @@ pub(crate) fn create_from_templates<T: TxnMut>(
         .and_then(StreamMode::parse)
         .or(fallback_mode)
         .unwrap_or(StreamMode::Log);
-    let (mapping, aliases) = match &composed {
-        Some(c) => (c.canonical_mappings.clone(), c.aliases.clone()),
-        None => (None, BTreeMap::new()),
+    let (mapping, aliases, settings) = match &composed {
+        Some(c) => (
+            c.canonical_mappings.clone(),
+            c.aliases.clone(),
+            crate::templates::stored_settings(&c.settings),
+        ),
+        None => (None, BTreeMap::new(), BTreeMap::new()),
     };
-    match create_index(txn, now, name, mode, mapping.as_ref(), &aliases)? {
+    match create_index(txn, now, name, mode, mapping.as_ref(), &aliases, &settings)? {
         Reply::StreamCreated(row, _) => Ok(Reply::Stream(row)),
         other => Ok(other),
     }

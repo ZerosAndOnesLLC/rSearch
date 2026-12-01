@@ -32,6 +32,10 @@ pub struct AppState {
     /// How long `?refresh` / `_refresh` waits for every live node's
     /// metastore replica to apply what the flush published.
     pub refresh_sync_timeout: std::time::Duration,
+    /// Default batch age (seconds) of (log, document) indices: what an
+    /// unset `index.refresh_interval` means, reported by
+    /// `GET _settings?include_defaults`.
+    pub default_refresh_secs: (u64, u64),
     /// Where this node keeps metastore backups (for the backup-age metric).
     pub backup_dir: std::path::PathBuf,
     /// Peer-transfer state, present only on replicated-backend nodes.
@@ -55,10 +59,13 @@ pub struct AppState {
     /// The node's split block cache, for `/metrics`; present on nodes
     /// with a search, ingest or control role.
     pub split_cache: Option<Arc<rsearch_index::SplitCache>>,
-    /// Short-TTL cache of all stream names for wildcard resolution — an
-    /// `_msearch` refresh resolves `logs-*` once per TTL instead of one
-    /// `list_streams` query per header/body pair per viewer.
-    pub stream_names: Arc<std::sync::Mutex<Option<(Arc<Vec<String>>, std::time::Instant)>>>,
+    /// Short-TTL cache of every stream's name and state (closed, blocks)
+    /// for wildcard resolution and enforcement — an `_msearch` refresh
+    /// resolves `logs-*` once per TTL instead of one `list_streams` query
+    /// per header/body pair per viewer. Set to None to drop it.
+    #[allow(clippy::type_complexity)]
+    pub stream_names:
+        Arc<std::sync::Mutex<Option<(Arc<crate::index_state::StreamCatalog>, std::time::Instant)>>>,
     /// The alias map, tagged with the metastore alias generation it was
     /// read at (see `cached_aliases`).
     #[allow(clippy::type_complexity)]
@@ -101,6 +108,10 @@ impl AppState {
             backup_dir: std::path::PathBuf::from(&config.node.data_dir).join("meta-backup"),
             refresh_sync_timeout: std::time::Duration::from_millis(
                 config.metastore.refresh_wait_timeout_ms,
+            ),
+            default_refresh_secs: (
+                config.ingest.max_batch_secs.max(1),
+                config.ingest.document_max_batch_secs.max(1),
             ),
             internal: None,
             bulk_forward: None,
@@ -159,22 +170,23 @@ impl AppState {
     pub async fn cached_stream_names(
         &self,
     ) -> Result<Arc<Vec<String>>, rsearch_metastore::MetastoreError> {
+        Ok(self.cached_catalog().await?.names.clone())
+    }
+
+    /// Every stream's name and state, cached briefly (see `stream_names`).
+    pub async fn cached_catalog(
+        &self,
+    ) -> Result<Arc<crate::index_state::StreamCatalog>, rsearch_metastore::MetastoreError> {
         const TTL: std::time::Duration = std::time::Duration::from_secs(5);
-        if let Some((names, at)) = self.stream_names.lock().unwrap().as_ref()
+        if let Some((catalog, at)) = self.stream_names.lock().unwrap().as_ref()
             && at.elapsed() < TTL
         {
-            return Ok(names.clone());
+            return Ok(catalog.clone());
         }
-        let names: Arc<Vec<String>> = Arc::new(
-            self.metastore
-                .list_streams()
-                .await?
-                .into_iter()
-                .map(|s| s.name)
-                .collect(),
-        );
-        *self.stream_names.lock().unwrap() = Some((names.clone(), std::time::Instant::now()));
-        Ok(names)
+        let records = self.metastore.list_streams().await?;
+        let catalog = Arc::new(crate::index_state::StreamCatalog::from_records(&records));
+        *self.stream_names.lock().unwrap() = Some((catalog.clone(), std::time::Instant::now()));
+        Ok(catalog)
     }
 
     /// Record a security-relevant event to the `rsearch-audit` stream

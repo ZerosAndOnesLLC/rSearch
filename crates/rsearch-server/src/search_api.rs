@@ -94,10 +94,14 @@ async fn run_search(
         }
     }
     let ignore_unavailable = flag(&params, "ignore_unavailable");
-    let Resolved { streams, filters } = match resolve_indices(&state, index, identity.as_ref()).await {
+    let mut resolved = match resolve_indices(&state, index, identity.as_ref()).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
+    if let Err(v) = check_readable(&state, &mut resolved, ignore_unavailable).await {
+        return v.response();
+    }
+    let Resolved { streams, filters } = resolved;
     let mut request = match SearchRequest::parse(index, &body_json) {
         Ok(request) => request,
         Err(e) => return map_search_error(e),
@@ -595,10 +599,16 @@ async fn run_msearch(state: AppState, default_index: Option<String>, body: Strin
             let ignore_unavailable = header
                 .get("ignore_unavailable")
                 .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
-            let Resolved { streams, filters } = match resolve_index_names(state, &index_pattern).await {
+            let mut resolved = match resolve_index_names(state, &index_pattern).await {
                 Ok(resolved) => resolved,
                 Err(e) => return error_item(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e),
             };
+            if let Err(v) = check_readable(state, &mut resolved, ignore_unavailable).await {
+                let mut item = json!({"error": v.error_body(), "status": v.status().as_u16()});
+                item["error"]["root_cause"] = json!([v.error_body()]);
+                return item;
+            }
+            let Resolved { streams, filters } = resolved;
             let result = match SearchRequest::parse(&index_pattern, &search_body) {
                 Ok(mut request) => {
                     request.streams = streams;
@@ -682,6 +692,27 @@ async fn resolve_indices(
     Ok(resolved)
 }
 
+/// Refuse a read of closed or read-blocked indices the way OpenSearch
+/// does (16.4). With `ignore_unavailable` a closed index is dropped
+/// from the request instead; a read block always refuses.
+pub(crate) async fn check_readable(
+    state: &AppState,
+    resolved: &mut Resolved,
+    ignore_unavailable: bool,
+) -> Result<(), crate::index_state::Violation> {
+    let Ok(catalog) = state.cached_catalog().await else {
+        // The search itself reports an unavailable metastore.
+        return Ok(());
+    };
+    if ignore_unavailable {
+        resolved.streams.retain(|s| !catalog.is_closed(s));
+    }
+    match catalog.check(&resolved.streams, crate::index_state::Op::Read) {
+        Some(v) => Err(v),
+        None => Ok(()),
+    }
+}
+
 /// GET /{index}/_mapping — Grafana fetches this to discover fields. The
 /// index may be a name, comma list, glob or `_all`, as on OpenSearch.
 pub async fn get_mapping(State(state): State<AppState>, Path(index): Path<String>) -> Response {
@@ -710,10 +741,15 @@ async fn mappings_for(state: &AppState, expression: &str) -> Response {
             return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
         }
     };
-    let targets = match crate::refresh_api::resolve_targets(&streams, &aliases, expression) {
+    let targets = match crate::refresh_api::resolve_targets(&streams, &aliases, expression, false) {
         Ok(targets) => targets,
         Err(missing) => return index_not_found(&missing),
     };
+    for stream in &targets {
+        if let Some(v) = crate::index_state::IndexState::of(stream).check(&stream.name, crate::index_state::Op::MetadataRead) {
+            return v.response();
+        }
+    }
     let mut out = serde_json::Map::new();
     for stream in targets {
         let mappings = mappings_json(state, stream).await;
@@ -793,10 +829,14 @@ async fn run_count(
     } else if let Some(q) = params.get("q") {
         search_body["query"] = json!({"query_string": {"query": q}});
     }
-    let Resolved { streams, filters } = match resolve_indices(&state, index, identity.as_ref()).await {
+    let mut resolved = match resolve_indices(&state, index, identity.as_ref()).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
+    if let Err(v) = check_readable(&state, &mut resolved, flag(&params, "ignore_unavailable")).await {
+        return v.response();
+    }
+    let Resolved { streams, filters } = resolved;
     let mut request = match SearchRequest::parse(index, &search_body) {
         Ok(request) => request,
         Err(e) => return map_search_error(e),
@@ -848,6 +888,9 @@ pub async fn put_mapping(
                 return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
             }
         };
+        if let Some(v) = crate::index_state::IndexState::of(&stream).check(&stream.name, crate::index_state::Op::MetadataWrite) {
+            return v.response();
+        }
         let existing = rsearch_index::IndexMapping::from_json(&stream.mapping).unwrap_or_default();
         // New fields may use a normalizer the index was created with.
         let incoming = match rsearch_index::IndexMapping::from_mapping_update(&body_json, &existing) {
@@ -1005,7 +1048,7 @@ pub async fn put_index(
             };
             match state
                 .metastore
-                .create_index(&index, plan.mode, plan.mapping, plan.aliases)
+                .create_index(&index, plan.mode, plan.mapping, plan.aliases, plan.settings)
                 .await
             {
                 Ok((_, true)) => {
@@ -1198,6 +1241,14 @@ pub async fn delete_index(
             ),
         );
     }
+    match state.cached_catalog().await {
+        Ok(catalog) => {
+            if let Some(v) = catalog.check(&targets, crate::index_state::Op::DeleteIndex) {
+                return v.response();
+            }
+        }
+        Err(e) => return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
+    }
     for target in &targets {
         match state.metastore.retire_stream(target).await {
             // Raced with another delete of the same name: already gone.
@@ -1242,23 +1293,6 @@ async fn concrete_indices(state: &AppState, name: &str) -> Result<Vec<String>, c
         Some(records) => records.iter().map(|r| r.index.clone()).collect(),
         None => vec![name.to_string()],
     })
-}
-
-/// ES-shaped settings block for a stream, including the `analysis`
-/// normalizers it was created with (issue #85).
-fn settings_json(stream: &rsearch_metastore::StreamRecord) -> Value {
-    let mut index = json!({
-        "mode": stream.mode,
-        "retention_hours": stream.retention_hours,
-        "number_of_shards": "1",
-        "number_of_replicas": "0",
-    });
-    if let Ok(mapping) = rsearch_index::IndexMapping::from_json(&stream.mapping)
-        && let Some(analysis) = mapping.analysis_json()
-    {
-        index["analysis"] = analysis;
-    }
-    json!({ "index": index })
 }
 
 /// ES-shaped mappings block for a stream: the declared properties, the
@@ -1360,25 +1394,6 @@ fn insert_dynamic_property(properties: &mut Value, path: &str, spec: Value) {
     }
 }
 
-/// GET /{index}/_settings (an alias: each of its indices).
-pub async fn get_settings(State(state): State<AppState>, Path(index): Path<String>) -> Response {
-    let names = match concrete_indices(&state, &index).await {
-        Ok(names) => names,
-        Err(response) => return *response,
-    };
-    let mut out = serde_json::Map::new();
-    for name in names {
-        match state.metastore.get_stream(&name).await {
-            Ok(stream) => {
-                out.insert(name, json!({"settings": settings_json(&stream)}));
-            }
-            Err(MetastoreError::StreamNotFound(_)) => return index_not_found(&index),
-            Err(e) => return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string()),
-        }
-    }
-    Json(Value::Object(out)).into_response()
-}
-
 /// GET /{index} — aliases, settings and mappings (what stock clients call
 /// to discover an index). An alias: each of its indices.
 pub async fn get_index(State(state): State<AppState>, Path(index): Path<String>) -> Response {
@@ -1394,13 +1409,24 @@ pub async fn get_index(State(state): State<AppState>, Path(index): Path<String>)
     for name in names {
         match state.metastore.get_stream(&name).await {
             Ok(stream) => {
+                if let Some(v) = crate::index_state::IndexState::of(&stream).check(&name, crate::index_state::Op::MetadataRead) {
+                    return v.response();
+                }
                 let mappings = mappings_json(&state, &stream).await;
                 out.insert(
                     name.clone(),
                     json!({
                         "aliases": crate::alias_api::index_aliases_json(&aliases, &name),
                         "mappings": mappings,
-                        "settings": settings_json(&stream),
+                        "settings": crate::index_settings::render(
+                            &stream,
+                            &crate::index_settings::RenderOptions {
+                                refresh_secs: state.default_refresh_secs,
+                                ..Default::default()
+                            },
+                        )
+                        .map(|v| v["settings"].clone())
+                        .unwrap_or_default(),
                     }),
                 );
             }

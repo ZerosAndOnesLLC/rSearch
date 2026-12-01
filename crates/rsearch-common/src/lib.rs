@@ -12,5 +12,7 @@ pub mod error;
 pub mod role;
 /// Tracing/logging initialization.
 pub mod telemetry;
+/// OpenSearch time values.
+pub mod time_value;
 /// FIPS-provider rustls setup for servers and clients.
 pub mod tls;

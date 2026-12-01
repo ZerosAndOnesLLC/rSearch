@@ -20,6 +20,8 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
         } => data::update_stream_mapping(txn, now, name, expected.as_ref(), mapping),
         Command::SetStreamMode { name, mode } => data::set_stream_mode(txn, now, name, *mode),
         Command::PromoteStreamToDocument { name } => data::promote_stream_to_document(txn, now, name),
+        Command::UpdateStreamSettings { names, set } => data::update_stream_settings(txn, now, names, set),
+        Command::SetStreamsClosed { names, closed } => data::set_streams_closed(txn, now, names, *closed),
         Command::SetStreamRetention {
             name,
             retention_hours,
@@ -135,7 +137,27 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
             mode,
             mapping,
             aliases,
-        } => template::create_index(txn, now, name, *mode, mapping.as_ref(), aliases),
+            settings,
+        } => template::create_index(txn, now, name, *mode, mapping.as_ref(), aliases, settings),
+        Command::RolloverAlias {
+            alias,
+            old_index,
+            new_index,
+            mode,
+            mapping,
+            aliases,
+            settings,
+        } => alias::rollover_alias(
+            txn,
+            now,
+            alias,
+            old_index,
+            new_index,
+            *mode,
+            mapping.as_ref(),
+            aliases,
+            settings,
+        ),
         Command::PutIndexTemplate { name, template: t, create } => {
             template::put_index_template(txn, name, t, *create)
         }

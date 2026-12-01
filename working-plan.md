@@ -533,11 +533,15 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       `index_patterns`, `template.settings/mappings/aliases`, `composed_of`),
       `_component_template`, legacy `_template`; applied on create and
       auto-create; `_index_template/_simulate[_index]`; `_cat/templates`.
-- [ ] 16.4 Index settings + lifecycle: `PUT /{index}/_settings` (dynamic:
+- [x] 16.4a Index settings + lifecycle: `PUT /{index}/_settings` (dynamic:
       `number_of_replicas` accepted, `index.blocks.*`, `refresh_interval`,
       retention), `_close`/`_open`, `PUT /{index}/_block/{block}`,
-      `_rollover` (needs 16.2), `_resolve/index`, data streams
-      (`_data_stream`, needs 16.3).
+      `_rollover` (aliases), `_resolve/index`.
+- [ ] 16.4b Data streams: `_data_stream` (create/get/delete, `_stats`,
+      `_modify`), template `data_stream` + `timestamp_field` (needs a
+      per-index timestamp field in the indexer), backing indices
+      `.ds-{name}-000001`, create-only writes, `_rollover` of a data
+      stream, data streams in `_resolve/index`.
 - [ ] 16.5 Document APIs: `_mget` (both forms, `_source` filtering),
       `_explain/{id}`, `_update_by_query`, `_reindex` (same-cluster, query,
       `dest.op_type`, script-free subset), `_termvectors` (needs D2 + term

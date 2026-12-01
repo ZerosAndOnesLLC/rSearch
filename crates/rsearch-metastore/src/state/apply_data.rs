@@ -32,7 +32,7 @@ pub(crate) fn live_stream<T: Txn>(txn: &T, name: &str) -> StoreResult<Option<Str
     txn.get(STREAMS, &k_id(id))
 }
 
-fn put_stream<T: TxnMut>(txn: &T, row: &StreamRow) -> StoreResult<()> {
+pub(crate) fn put_stream<T: TxnMut>(txn: &T, row: &StreamRow) -> StoreResult<()> {
     txn.put(STREAMS, &k_id(row.id), row)
 }
 
@@ -70,6 +70,8 @@ pub(crate) fn create_stream_row<T: TxnMut>(
         created_ms: now,
         updated_ms: now,
         deleted_ms: None,
+        settings: BTreeMap::new(),
+        closed: false,
     };
     put_stream(txn, &row)?;
     txn.put_raw(STREAMS_BY_NAME, &k_str(name), &id.to_be_bytes())?;
@@ -136,6 +138,72 @@ pub(crate) fn promote_stream_to_document<T: TxnMut>(
     row.updated_ms = now;
     put_stream(txn, &row)?;
     Ok(Reply::Bool(true))
+}
+
+/// Set (Some) or reset (None) settings on every named stream, all or
+/// none. `index.retention_hours` is the retention column, not a setting.
+pub(crate) fn update_stream_settings<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    names: &[String],
+    set: &BTreeMap<String, Option<serde_json::Value>>,
+) -> StoreResult<Reply> {
+    let mut rows = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(row) = live_stream(txn, name)? else {
+            return fail(ApplyError::StreamNotFound(name.clone()));
+        };
+        rows.push(row);
+    }
+    for mut row in rows {
+        for (key, value) in set {
+            if key == RETENTION_KEY {
+                row.retention_hours = value
+                    .as_ref()
+                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))
+                    .and_then(|v| v.parse::<i32>().ok());
+                continue;
+            }
+            match value {
+                Some(v) => row.settings.insert(key.clone(), v.clone()),
+                None => row.settings.remove(key),
+            };
+        }
+        row.updated_ms = now;
+        put_stream(txn, &row)?;
+    }
+    Ok(Reply::Unit)
+}
+
+/// The retention column's settings key.
+pub(crate) const RETENTION_KEY: &str = "index.retention_hours";
+
+/// Close (or open) every named stream, all or none; replies the names
+/// whose state changed.
+pub(crate) fn set_streams_closed<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    names: &[String],
+    closed: bool,
+) -> StoreResult<Reply> {
+    let mut rows = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(row) = live_stream(txn, name)? else {
+            return fail(ApplyError::StreamNotFound(name.clone()));
+        };
+        rows.push(row);
+    }
+    let mut changed = Vec::new();
+    for mut row in rows {
+        if row.closed == closed {
+            continue;
+        }
+        row.closed = closed;
+        row.updated_ms = now;
+        put_stream(txn, &row)?;
+        changed.push(row.name);
+    }
+    Ok(Reply::Names(changed))
 }
 
 pub(crate) fn set_stream_retention<T: TxnMut>(

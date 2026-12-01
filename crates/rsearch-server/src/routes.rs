@@ -141,7 +141,26 @@ pub fn router(state: AppState) -> Router {
             "/{index}/_refresh",
             post(crate::refresh_api::refresh_index).get(crate::refresh_api::refresh_index),
         )
-        .route("/{index}/_settings", get(search_api::get_settings))
+        // Index settings and lifecycle (16.4).
+        .route(
+            "/_settings",
+            get(crate::lifecycle_api::get_all_settings).put(crate::lifecycle_api::put_all_settings),
+        )
+        .route("/_settings/{name}", get(crate::lifecycle_api::get_all_settings_named))
+        .route(
+            "/{index}/_settings",
+            get(crate::lifecycle_api::get_settings).put(crate::lifecycle_api::put_settings),
+        )
+        .route("/{index}/_settings/{name}", get(crate::lifecycle_api::get_settings_named))
+        .route("/{index}/_setting/{name}", get(crate::lifecycle_api::get_settings_named))
+        .route("/{index}/_block/{block}", axum::routing::put(crate::lifecycle_api::put_block))
+        .route("/_close", post(crate::lifecycle_api::index_missing))
+        .route("/_open", post(crate::lifecycle_api::index_missing))
+        .route("/{index}/_close", post(crate::lifecycle_api::close_index))
+        .route("/{index}/_open", post(crate::lifecycle_api::open_index))
+        .route("/_resolve/index/{name}", get(crate::lifecycle_api::resolve_index))
+        .route("/{alias}/_rollover", post(crate::lifecycle_api::rollover))
+        .route("/{alias}/_rollover/{new_index}", post(crate::lifecycle_api::rollover_named))
         .route(
             "/{index}",
             axum::routing::put(search_api::put_index)

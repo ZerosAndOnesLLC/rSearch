@@ -253,7 +253,7 @@ async fn doc_target(
         aliases.single_index(index)
     };
     let target = match resolved {
-        None => return Ok(index.to_string()),
+        None => index.to_string(),
         Some(Ok(target)) => target,
         Some(Err(reason)) => {
             return Err(Box::new(crate::search_api::es_error(
@@ -275,6 +275,13 @@ async fn doc_target(
                 identity.name
             ),
         )));
+    }
+    // Writes are checked per item by the bulk path; reads here (16.4).
+    if !write
+        && let Ok(catalog) = state.cached_catalog().await
+        && let Some(v) = catalog.state(&target).check(&target, crate::index_state::Op::Read)
+    {
+        return Err(Box::new(v.response()));
     }
     Ok(target)
 }

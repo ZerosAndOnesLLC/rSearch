@@ -55,6 +55,12 @@ pub(crate) struct StreamRow {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub deleted_ms: Option<i64>,
+    /// User-set index settings, flat `index.`-prefixed keys (16.4).
+    #[serde(default)]
+    pub settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Closed by `_close` (16.4): no reads or writes until `_open`.
+    #[serde(default)]
+    pub closed: bool,
 }
 
 /// Rollups kept current by apply, replacing whole-table aggregates.

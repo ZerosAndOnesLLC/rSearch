@@ -165,6 +165,37 @@ impl Metastore {
         }
     }
 
+    /// `PUT /{index}/_settings`: set (Some) or reset (None) flat
+    /// `index.*` settings on every named stream, all or none
+    /// (`StreamNotFound` names the first missing one).
+    pub async fn update_stream_settings(
+        &self,
+        names: &[String],
+        set: std::collections::BTreeMap<String, Option<serde_json::Value>>,
+    ) -> MetastoreResult<()> {
+        self.propose(Command::UpdateStreamSettings {
+            names: names.to_vec(),
+            set,
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// `_close` (`closed: true`) or `_open`: all or none; returns the
+    /// names whose state changed.
+    pub async fn set_streams_closed(&self, names: &[String], closed: bool) -> MetastoreResult<Vec<String>> {
+        match self
+            .propose(Command::SetStreamsClosed {
+                names: names.to_vec(),
+                closed,
+            })
+            .await?
+        {
+            Reply::Names(names) => Ok(names),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Set (or clear, with None) a stream's retention window in hours.
     pub async fn set_stream_retention(&self, name: &str, retention_hours: Option<i32>) -> MetastoreResult<()> {
         self.propose(Command::SetStreamRetention {

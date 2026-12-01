@@ -223,6 +223,21 @@ fn classify(method: &str, path: &str) -> Action {
         ("GET", [index, "_mapping"]) | ("GET", [index, "_settings"]) => {
             Action::Search(Some(index.to_string()))
         }
+        // Settings and lifecycle (16.4). Reads of one index's settings are
+        // stream-scoped search; the all-index forms and `_resolve` need
+        // global search access. Settings, blocks, close/open are index
+        // setup — the level of PUT /{index}; the handler re-checks what an
+        // expression expands to. `_rollover` creates an index the path does
+        // not name, and PUT /_settings touches every index: admin.
+        ("GET", ["_settings", ..]) | ("GET", ["_resolve", "index", _]) => Action::Search(None),
+        ("GET", [index, "_settings" | "_setting", _]) if !index.starts_with('_') => {
+            Action::Search(Some(index.to_string()))
+        }
+        ("PUT", [index, "_settings"]) | ("PUT", [index, "_block", _]) | ("POST", [index, "_close" | "_open"])
+            if !index.starts_with('_') =>
+        {
+            Action::Ingest(Some(index.to_string()))
+        }
 
         ("GET", ["_cat", ..]) | ("GET", ["_rsearch", "stats"]) => Action::Search(None),
         // Alias reads (16.2). The all-index forms need global search

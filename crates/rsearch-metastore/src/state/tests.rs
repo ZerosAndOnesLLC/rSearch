@@ -740,14 +740,140 @@ mod templates {
         aliases.insert("taken".to_string(), AliasProps::default());
         let r = f.run(
             0,
-            Command::CreateIndex { name: "n".into(), mode: StreamMode::Document, mapping: None, aliases },
+            Command::CreateIndex { name: "n".into(), mode: StreamMode::Document, mapping: None, aliases, settings: BTreeMap::new() },
         );
         assert!(matches!(r, Reply::Err(ApplyError::InvalidAliasName(_))), "{r:?}");
         assert!(f.store.read(|t| read::get_stream(t, "n")).unwrap().is_none());
         let r = f.run(
             0,
-            Command::CreateIndex { name: "taken".into(), mode: StreamMode::Document, mapping: None, aliases: BTreeMap::new() },
+            Command::CreateIndex { name: "taken".into(), mode: StreamMode::Document, mapping: None, aliases: BTreeMap::new(), settings: BTreeMap::new() },
         );
         assert!(matches!(r, Reply::StreamCreated(_, false)), "{r:?}");
+    }
+}
+
+mod lifecycle {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::types::AliasProps;
+
+    fn rollover(f: &Fixture, alias: &str, old: &str, new: &str) -> Reply {
+        f.run(
+            0,
+            Command::RolloverAlias {
+                alias: alias.into(),
+                old_index: old.into(),
+                new_index: new.into(),
+                mode: StreamMode::Log,
+                mapping: None,
+                aliases: BTreeMap::new(),
+                settings: BTreeMap::new(),
+            },
+        )
+    }
+
+    fn alias_rows(f: &Fixture, alias: &str) -> Vec<(String, Option<bool>)> {
+        f.store
+            .read(super::super::apply_alias::all_aliases)
+            .unwrap()
+            .into_iter()
+            .filter(|((a, _), _)| a == alias)
+            .map(|((_, i), row)| (i, row.is_write_index))
+            .collect()
+    }
+
+    fn create_with_alias(f: &Fixture, index: &str, alias: &str, write: Option<bool>) {
+        let mut aliases = BTreeMap::new();
+        aliases.insert(alias.to_string(), AliasProps { is_write_index: write, ..Default::default() });
+        let r = f.run(
+            0,
+            Command::CreateIndex {
+                name: index.into(),
+                mode: StreamMode::Log,
+                mapping: None,
+                aliases,
+                settings: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(r, Reply::StreamCreated(_, true)), "{r:?}");
+    }
+
+    #[test]
+    fn settings_update_all_or_nothing_and_reset() {
+        let f = fixture();
+        f.stream("a");
+        f.stream("b");
+        let mut set = BTreeMap::new();
+        set.insert("index.blocks.write".to_string(), Some(serde_json::json!("true")));
+        set.insert("index.retention_hours".to_string(), Some(serde_json::json!("48")));
+        let r = f.run(1, Command::UpdateStreamSettings { names: vec!["a".into(), "nope".into()], set: set.clone() });
+        assert_eq!(err(r), ApplyError::StreamNotFound("nope".into()));
+        let a = f.store.read(|t| read::get_stream(t, "a")).unwrap().unwrap();
+        assert!(a.settings.is_empty(), "a failed update changes nothing");
+        let r = f.run(1, Command::UpdateStreamSettings { names: vec!["a".into(), "b".into()], set });
+        assert!(matches!(r, Reply::Unit));
+        for name in ["a", "b"] {
+            let row = f.store.read(|t| read::get_stream(t, name)).unwrap().unwrap();
+            assert_eq!(row.settings.get("index.blocks.write"), Some(&serde_json::json!("true")));
+            assert_eq!(row.retention_hours, Some(48));
+            assert!(!row.settings.contains_key("index.retention_hours"));
+        }
+        let mut reset = BTreeMap::new();
+        reset.insert("index.blocks.write".to_string(), None);
+        reset.insert("index.retention_hours".to_string(), None);
+        f.run(2, Command::UpdateStreamSettings { names: vec!["a".into()], set: reset });
+        let a = f.store.read(|t| read::get_stream(t, "a")).unwrap().unwrap();
+        assert!(a.settings.is_empty() && a.retention_hours.is_none());
+    }
+
+    #[test]
+    fn close_and_open_report_changes() {
+        let f = fixture();
+        f.stream("a");
+        f.stream("b");
+        let r = f.run(1, Command::SetStreamsClosed { names: vec!["a".into()], closed: true });
+        assert!(matches!(&r, Reply::Names(n) if n == &["a".to_string()]), "{r:?}");
+        let r = f.run(1, Command::SetStreamsClosed { names: vec!["a".into(), "b".into()], closed: true });
+        assert!(matches!(&r, Reply::Names(n) if n == &["b".to_string()]), "already-closed a unchanged: {r:?}");
+        let r = f.run(1, Command::SetStreamsClosed { names: vec!["a".into(), "x".into()], closed: false });
+        assert_eq!(err(r), ApplyError::StreamNotFound("x".into()));
+        assert!(f.store.read(|t| read::get_stream(t, "a")).unwrap().unwrap().closed, "all or nothing");
+    }
+
+    #[test]
+    fn rollover_moves_the_write_role() {
+        let f = fixture();
+        create_with_alias(&f, "r-000001", "rw", Some(true));
+        let r = rollover(&f, "rw", "r-000001", "r-000002");
+        assert!(matches!(r, Reply::StreamCreated(_, true)), "{r:?}");
+        assert_eq!(
+            alias_rows(&f, "rw"),
+            vec![("r-000001".to_string(), Some(false)), ("r-000002".to_string(), Some(true))]
+        );
+        // Stale old index: refused, nothing created.
+        let r = rollover(&f, "rw", "r-000001", "r-000003");
+        assert!(rejected_reason(&r).contains("does not point to a write index"), "{r:?}");
+        assert!(f.store.read(|t| read::get_stream(t, "r-000003")).unwrap().is_none());
+        let r = rollover(&f, "rw", "r-000002", "r-000001");
+        assert!(rejected_reason(&r).contains("already exists"), "{r:?}");
+        let r = rollover(&f, "nope", "r-000002", "r-000009");
+        assert!(rejected_reason(&r).contains("does not exist"), "{r:?}");
+    }
+
+    #[test]
+    fn rollover_of_an_implicit_write_index_moves_the_alias() {
+        let f = fixture();
+        create_with_alias(&f, "s-1", "s", None);
+        let r = rollover(&f, "s", "s-1", "s-000002");
+        assert!(matches!(r, Reply::StreamCreated(_, true)), "{r:?}");
+        assert_eq!(alias_rows(&f, "s"), vec![("s-000002".to_string(), None)]);
+    }
+
+    fn rejected_reason(r: &Reply) -> String {
+        match r {
+            Reply::Err(ApplyError::Rejected { reason, .. }) => reason.clone(),
+            other => format!("{other:?}"),
+        }
     }
 }
