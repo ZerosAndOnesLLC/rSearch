@@ -717,6 +717,8 @@ pub(crate) struct CreatePlan {
     pub mode: StreamMode,
     pub mapping: Option<Value>,
     pub aliases: BTreeMap<String, rsearch_metastore::AliasProps>,
+    /// Flat `index.*` settings the index stores (16.4).
+    pub settings: BTreeMap<String, Value>,
 }
 
 pub(crate) async fn plan_create(
@@ -760,7 +762,14 @@ pub(crate) async fn plan_create(
     if let Some(a) = body.get("aliases") {
         aliases.extend(parse_alias_map(a)?);
     }
-    Ok(CreatePlan { mode, mapping, aliases })
+    let stored = rsearch_metastore::stored_settings(&settings);
+    crate::index_settings::validate_create(&stored)?;
+    Ok(CreatePlan {
+        mode,
+        mapping,
+        aliases,
+        settings: stored,
+    })
 }
 
 // ---- _cat/templates ----

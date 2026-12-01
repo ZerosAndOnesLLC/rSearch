@@ -13,7 +13,7 @@ use super::keys::{KeyBuf, KeyReader};
 use super::rows::{AliasRow, decode};
 use super::tables::{ALIASES, ALIASES_BY_INDEX, STREAMS_BY_NAME};
 use super::txn::{StoreResult, Txn, TxnMut};
-use crate::types::{AliasAction, glob_matches};
+use crate::types::{AliasAction, AliasProps, StreamMode, glob_matches};
 
 pub(crate) fn k_alias(alias: &str, index: &str) -> Vec<u8> {
     KeyBuf::new().str(alias).str(index).into_vec()
@@ -220,4 +220,89 @@ pub(crate) fn alias_actions<T: TxnMut>(
         }
     }
     Ok(Reply::Names(retire))
+}
+
+/// The index writes through `alias` land in: the one marked
+/// `is_write_index: true`, else its only index unless that one is
+/// marked `false`. `rows` are the alias's (index, row) pairs.
+pub(crate) fn write_index_of<'a>(rows: &'a [(String, AliasRow)]) -> Option<&'a str> {
+    if let Some((index, _)) = rows.iter().find(|(_, r)| r.is_write_index == Some(true)) {
+        return Some(index);
+    }
+    match rows {
+        [(index, row)] if row.is_write_index != Some(false) => Some(index),
+        _ => None,
+    }
+}
+
+fn rejected(reason: String) -> ApplyError {
+    ApplyError::Rejected {
+        status: 400,
+        error_type: "illegal_argument_exception".to_string(),
+        reason,
+    }
+}
+
+/// `POST /{alias}/_rollover`: create `new_index` and hand it the alias's
+/// write role, in one step. An explicit write index keeps the alias
+/// with `is_write_index: false`; an implicit one (an alias's only
+/// index) loses the alias, as in OpenSearch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rollover_alias<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    alias: &str,
+    old_index: &str,
+    new_index: &str,
+    mode: StreamMode,
+    mapping: Option<&serde_json::Value>,
+    aliases: &BTreeMap<String, AliasProps>,
+    settings: &BTreeMap<String, serde_json::Value>,
+) -> StoreResult<Reply> {
+    let rows: Vec<(String, AliasRow)> = all_aliases(txn)?
+        .into_iter()
+        .filter(|((a, _), _)| a == alias)
+        .map(|((_, index), row)| (index, row))
+        .collect();
+    if rows.is_empty() {
+        return fail(rejected(format!("rollover target [{alias}] does not exist")));
+    }
+    if write_index_of(&rows) != Some(old_index) {
+        return fail(rejected(format!(
+            "rollover target [{alias}] does not point to a write index"
+        )));
+    }
+    if super::apply_data::live_stream(txn, new_index)?.is_some() {
+        return fail(ApplyError::Rejected {
+            status: 400,
+            error_type: "resource_already_exists_exception".to_string(),
+            reason: format!("index [{new_index}] already exists"),
+        });
+    }
+    // The rolled alias is set below; a body/template copy of it must not
+    // race it into a second write index.
+    let mut extra = aliases.clone();
+    extra.remove(alias);
+    let created = super::apply_template::create_index(txn, now, new_index, mode, mapping, &extra, settings)?;
+    if let Reply::Err(e) = created {
+        return Ok(Reply::Err(e));
+    }
+    let old_row = rows
+        .iter()
+        .find(|(index, _)| index == old_index)
+        .map(|(_, row)| row.clone())
+        .expect("write index is one of the alias rows");
+    let mut new_row = old_row.clone();
+    if old_row.is_write_index == Some(true) {
+        let mut demoted = old_row;
+        demoted.is_write_index = Some(false);
+        txn.put(ALIASES, &k_alias(alias, old_index), &demoted)?;
+        new_row.is_write_index = Some(true);
+    } else {
+        txn.del(ALIASES, &k_alias(alias, old_index))?;
+        txn.del(ALIASES_BY_INDEX, &k_alias_by_index(old_index, alias))?;
+    }
+    txn.put(ALIASES, &k_alias(alias, new_index), &new_row)?;
+    txn.mark(ALIASES_BY_INDEX, &k_alias_by_index(new_index, alias))?;
+    Ok(created)
 }

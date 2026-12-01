@@ -137,6 +137,9 @@ enum WorkerMsg {
     /// The stream was promoted to document mode: age the current batch
     /// (and later ones) by `document_max_batch_secs`.
     Promoted,
+    /// The stream's settings changed on this node (`refresh_interval`):
+    /// re-read them now rather than at the next flush.
+    Rebind,
 }
 
 struct WorkItem {
@@ -466,6 +469,16 @@ impl IngestPipeline {
         Ok(info)
     }
 
+    /// Tell this node's worker for `name` (if any) to re-read the
+    /// stream's settings now (`PUT _settings` changed `refresh_interval`).
+    pub fn rebind_stream(&self, name: &str) {
+        let tx = self.inner.workers.read().unwrap().get(name).cloned();
+        if let Some(tx) = tx {
+            // Best effort: a full queue rebinds at the next flush anyway.
+            let _ = tx.try_send(WorkerMsg::Rebind);
+        }
+    }
+
     /// Drop a cached [`StreamInfo`] (after this node changed the stream's
     /// mode) so the next write re-reads it.
     pub fn forget_stream(&self, name: &str) {
@@ -678,6 +691,7 @@ impl IngestPipeline {
             stream.to_string(),
             record.id,
             record.is_document_mode(),
+            Refresh::of(&record),
             schema,
             rx,
         ));
@@ -696,21 +710,55 @@ impl IngestPipeline {
 /// task + bounded queue + schema for the life of the process.
 const WORKER_IDLE_EXIT_SECS: u64 = 600;
 
+/// A stream's `index.refresh_interval`: how long a batch may wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    /// Unset: the node's `max_batch_secs` / `document_max_batch_secs`.
+    Default,
+    /// Cut every so often (never below one second: every cut is a split).
+    Every(Duration),
+    /// `-1`: no time-based cut; size and refresh requests still cut.
+    Never,
+}
+
+/// The shortest batch age a `refresh_interval` gets.
+const MIN_REFRESH: Duration = Duration::from_secs(1);
+
+impl Refresh {
+    fn of(record: &rsearch_metastore::StreamRecord) -> Self {
+        match record
+            .setting("index.refresh_interval")
+            .and_then(rsearch_common::time_value::parse_time_value)
+        {
+            None => Refresh::Default,
+            Some(None) => Refresh::Never,
+            Some(Some(d)) => Refresh::Every(d.max(MIN_REFRESH)),
+        }
+    }
+}
+
 /// The stream a worker flushes into, re-resolved before every flush
 /// attempt (see [`flush`]).
 struct WorkerStream {
     name: String,
     id: i64,
     document_mode: bool,
+    refresh: Refresh,
     schema: MappedSchema,
     mapping_json: Value,
 }
 
+/// How far out a `refresh_interval: -1` batch's deadline sits; size and
+/// refresh requests cut it long before.
+const NEVER: Duration = Duration::from_secs(365 * 86_400);
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_worker(
     inner: Arc<PipelineInner>,
     stream: String,
     stream_id: i64,
     document_mode: bool,
+    refresh: Refresh,
     schema: MappedSchema,
     mut rx: mpsc::Receiver<WorkerMsg>,
 ) {
@@ -725,24 +773,32 @@ async fn stream_worker(
         name: stream.clone(),
         id: stream_id,
         document_mode,
+        refresh,
         schema,
         mapping_json,
     };
-    let batch_age = |document_mode: bool| {
-        let secs = if document_mode {
-            inner.config.document_max_batch_secs
-        } else {
-            inner.config.max_batch_secs
-        };
-        Duration::from_secs(secs.max(1))
+    let batch_age = |target: &WorkerStream| match target.refresh {
+        Refresh::Every(d) => d,
+        Refresh::Never => NEVER,
+        Refresh::Default => {
+            let secs = if target.document_mode {
+                inner.config.document_max_batch_secs
+            } else {
+                inner.config.max_batch_secs
+            };
+            Duration::from_secs(secs.max(1))
+        }
     };
+    // When the current batch's first document arrived.
+    let mut batch_started = tokio::time::Instant::now();
 
     loop {
         let flush_now = tokio::select! {
             msg = rx.recv() => match msg {
                 Some(WorkerMsg::Doc(item)) => {
                     if buffer.is_empty() {
-                        deadline = tokio::time::Instant::now() + batch_age(target.document_mode);
+                        batch_started = tokio::time::Instant::now();
+                        deadline = batch_started + batch_age(&target);
                     }
                     buffer.push(item);
                     buffer.len() >= max_docs
@@ -751,8 +807,22 @@ async fn stream_worker(
                     if !target.document_mode {
                         target.document_mode = true;
                         if !buffer.is_empty() {
-                            deadline = deadline.min(tokio::time::Instant::now() + batch_age(true));
+                            deadline = batch_started + batch_age(&target);
                         }
+                    }
+                    false
+                }
+                Some(WorkerMsg::Rebind) => {
+                    // Through the read barrier: the change was just made
+                    // and this node's replica may not have applied it.
+                    if let Ok(record) = inner.metastore.get_stream_fresh(&target.name).await
+                        && record.id == target.id
+                    {
+                        target.refresh = Refresh::of(&record);
+                    }
+                    if !buffer.is_empty() {
+                        // May already be past: the batch is cut at once.
+                        deadline = batch_started + batch_age(&target);
                     }
                     false
                 }
@@ -788,7 +858,7 @@ async fn stream_worker(
                         match msg {
                             WorkerMsg::Doc(item) => buffer.push(item),
                             WorkerMsg::Flush(done) => waiters.push(done),
-                            WorkerMsg::Promoted => {}
+                            WorkerMsg::Promoted | WorkerMsg::Rebind => {}
                         }
                     }
                     if !buffer.is_empty() {
@@ -846,6 +916,7 @@ async fn resolve_target(inner: &Arc<PipelineInner>, target: &mut WorkerStream) -
                 target.document_mode = record.is_document_mode();
                 inner.stream_info.write().unwrap().remove(&target.name);
             }
+            target.refresh = Refresh::of(&record);
             if record.mapping != target.mapping_json {
                 let mapping = IndexMapping::from_json(&record.mapping).unwrap_or_default();
                 target.schema = MappedSchema::build(mapping);

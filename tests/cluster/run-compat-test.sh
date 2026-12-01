@@ -258,4 +258,46 @@ say "  scoped keys refresh only inside their streams"
 [ "$(code -XPOST "$U/app-*,keep/_refresh" -H "Authorization: Bearer $KEY")" = 403 ] || fail "list escaping the scope is denied"
 [ "$(code -XPOST "$U/_refresh" -H "Authorization: Bearer $KEY")" = 403 ] || fail "scoped key cannot refresh everything"
 
-say "PASS: OpenSearch compatibility (#71 #72 #73 #74 #76 #77 #80)"
+say "16.4 index settings, blocks, close/open, _resolve, rollover"
+blocked() { echo "index [$1] blocked by: [$2];"; }
+curl -s -XPUT "$U/st" -H "$J" -H "$A" -d '{"settings":{"number_of_shards":1,"refresh_interval":"1s"}}' >/dev/null
+[ "$(curl -s "$U/st/_settings/index.refresh_interval" -H "$A" | jq -cS .)" = '{"st":{"settings":{"index":{"refresh_interval":"1s"}}}}' ] \
+  || fail "creation settings are stored: $(curl -s "$U/st/_settings" -H "$A")"
+[ "$(curl -s -XPUT "$U/st/_settings" -H "$J" -H "$A" -d '{"index":{"number_of_replicas":2,"blocks.write":true}}' | jq -r .acknowledged)" = true ] || fail "PUT _settings"
+[ "$(curl -s "$U/st/_settings/index.number_of_replicas?flat_settings=true" -H "$A" | jq -cS .)" = '{"st":{"settings":{"index.number_of_replicas":"2"}}}' ] || fail "flat_settings + name filter"
+[ "$(curl -s -XPUT "$U/st/_settings" -H "$J" -H "$A" -d '{"index.number_of_shards":2}' | jq -r .error.reason)" = "Can't update non dynamic settings [[index.number_of_shards]] for open indices [[st]]" ] || fail "static setting refused"
+[ "$(code -XPUT "$U/st/_settings" -H "$J" -H "$A" -d '{"index.codec":"best_compression"}')" = 400 ] || fail "unsupported setting refused"
+R=$(curl -s -XPOST "$U/st/_doc" -H "$J" -H "$A" -d '{"a":1}')
+[ "$(echo "$R" | jq -r .error.reason)" = "$(blocked st 'FORBIDDEN/8/index write (api)')" ] || fail "write block: $R"
+[ "$(curl -s -XPUT "$U/st/_settings" -H "$J" -H "$A" -d '{"index.blocks.write":false}' | jq -r .acknowledged)" = true ] || fail "unblock"
+curl -s -XPOST "$U/st/_doc" -H "$J" -H "$A" -d '{"a":1}' >/dev/null
+for _ in $(seq 1 20); do [ "$(curl -s "$U/st/_count" -H "$A" | jq -r .count)" = 1 ] && break; pause 0.25; done
+[ "$(curl -s "$U/st/_count" -H "$A" | jq -r .count)" = 1 ] || fail "refresh_interval 1s cuts a log batch (max_batch_secs is 3)"
+[ "$(curl -s -XPUT "$U/st/_block/read" -H "$A" | jq -cS .)" = '{"acknowledged":true,"indices":[{"blocked":true,"name":"st"}],"shards_acknowledged":true}' ] || fail "_block"
+[ "$(curl -s "$U/st/_search" -H "$A" | jq -r .status)" = 403 ] || fail "read block refuses search"
+[ "$(code -XPUT "$U/st/_block/bogus" -H "$A")" = 400 ] || fail "unknown block"
+curl -s -XPUT "$U/st/_settings" -H "$J" -H "$A" -d '{"index.blocks.read":null}' >/dev/null
+curl -s -XPUT "$U/st/_block/read_only" -H "$A" >/dev/null
+[ "$(code -XDELETE "$U/st" -H "$A")" = 403 ] || fail "read_only refuses index deletion"
+curl -s -XPUT "$U/st/_settings" -H "$J" -H "$A" -d '{"index.blocks.read_only":false}' >/dev/null
+say "  _close / _open"
+[ "$(curl -s -XPOST "$U/st/_close" -H "$A" | jq -cS .)" = '{"acknowledged":true,"indices":{"st":{"closed":true}},"shards_acknowledged":true}' ] || fail "_close"
+[ "$(curl -s -XPOST "$U/st/_close" -H "$A" | jq -cS .)" = '{"acknowledged":true,"indices":{},"shards_acknowledged":false}' ] || fail "_close again"
+[ "$(curl -s "$U/st/_search" -H "$A" | jq -r .error.type)" = index_closed_exception ] || fail "closed index refuses search"
+[ "$(curl -s "$U/st/_search?ignore_unavailable=true" -H "$A" | jq -r .hits.total.value)" = 0 ] || fail "ignore_unavailable skips it"
+[ "$(curl -s -XPOST "$U/_bulk" -H "$ND" -H "$A" --data-binary $'{"index":{"_index":"st"}}\n{"a":1}\n' | jq -r '.items[0].index.error.type')" = index_closed_exception ] || fail "closed index refuses bulk items"
+[ "$(curl -s "$U/_resolve/index/s*" -H "$A" | jq -c '[.indices[].name]')" = '[]' ] || fail "_resolve wildcard skips closed"
+[ "$(curl -s "$U/_resolve/index/st?expand_wildcards=all" -H "$A" | jq -c '.indices[0].attributes')" = '["closed"]' ] || fail "_resolve reports closed"
+[ "$(code -XPOST "$U/_close" -H "$A")" = 400 ] || fail "_close without index"
+[ "$(curl -s -XPOST "$U/st/_open" -H "$A" | jq -cS .)" = '{"acknowledged":true,"shards_acknowledged":true}' ] || fail "_open"
+[ "$(curl -s "$U/st/_count" -H "$A" | jq -r .count)" = 1 ] || fail "reopened index serves its documents"
+say "  rollover"
+curl -s -XPUT "$U/ro-000001" -H "$J" -H "$A" -d '{"aliases":{"ro":{"is_write_index":true}}}' >/dev/null
+R=$(curl -s -XPOST "$U/ro/_rollover?dry_run=true" -H "$J" -H "$A" -d '{"conditions":{"max_docs":5,"max_age":"1d"}}')
+[ "$(echo "$R" | jq -cS .)" = '{"acknowledged":false,"conditions":{"[max_age: 1d]":false,"[max_docs: 5]":false},"dry_run":true,"new_index":"ro-000002","old_index":"ro-000001","rolled_over":false,"shards_acknowledged":false}' ] || fail "dry run: $R"
+[ "$(curl -s -XPOST "$U/ro/_rollover" -H "$A" | jq -r .rolled_over)" = true ] || fail "unconditional rollover"
+[ "$(curl -s "$U/_alias/ro" -H "$A" | jq -cS .)" = '{"ro-000001":{"aliases":{"ro":{"is_write_index":false}}},"ro-000002":{"aliases":{"ro":{"is_write_index":true}}}}' ] || fail "write role moved"
+[ "$(curl -s -XPOST "$U/ro/_doc?refresh=true" -H "$J" -H "$A" -d '{"a":1}' | jq -r ._index)" = ro-000002 ] || fail "writes land in the new index"
+[ "$(curl -s -XPOST "$U/st/_rollover" -H "$A" | jq -r .error.reason)" = "rollover target is a [concrete index] but one of [alias,data_stream] was expected" ] || fail "rollover of a concrete index"
+
+say "PASS: OpenSearch compatibility (#71 #72 #73 #74 #76 #77 #80, 16.4)"

@@ -212,17 +212,12 @@ pub async fn resolve_index_names(state: &AppState, expression: &str) -> Result<R
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
-    let needs_listing = parts.is_empty()
-        || parts
-            .iter()
-            .any(|p| *p == "_all" || p.contains('*') || p.starts_with('-'));
-    let all: Arc<Vec<String>> = if needs_listing {
-        state.cached_stream_names().await.map_err(|e| e.to_string())?
-    } else {
-        Arc::new(Vec::new())
-    };
+    // Wildcards expand to open indices only (OpenSearch's default
+    // `expand_wildcards=open`); a closed index named outright is kept and
+    // refused by the caller's state check.
+    let catalog = state.cached_catalog().await.map_err(|e| e.to_string())?;
     let aliases = state.cached_aliases().await.map_err(|e| e.to_string())?;
-    Ok(expand_index_expression(&parts, &all, &aliases))
+    Ok(expand_index_expression(&parts, &catalog.open, &aliases))
 }
 
 #[cfg(test)]

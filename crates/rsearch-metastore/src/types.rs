@@ -81,6 +81,13 @@ pub struct StreamRecord {
     pub retention_hours: Option<i32>,
     /// Raw mode string; parse via [`StreamRecord::mode`].
     pub mode: String,
+    /// User-set index settings, flat `index.`-prefixed keys with
+    /// OpenSearch's string (or list) values.
+    pub settings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Closed by `POST /{index}/_close`.
+    pub closed: bool,
+    /// Creation time, epoch millis (`index.creation_date`).
+    pub created_ms: i64,
 }
 
 impl StreamRecord {
@@ -93,6 +100,16 @@ impl StreamRecord {
     pub fn is_document_mode(&self) -> bool {
         self.mode() == StreamMode::Document
     }
+
+    /// A user-set setting's value as a string (`index.blocks.write`).
+    pub fn setting(&self, key: &str) -> Option<&str> {
+        self.settings.get(key).and_then(serde_json::Value::as_str)
+    }
+
+    /// Whether `index.blocks.{block}` is set to true.
+    pub fn blocked(&self, block: &str) -> bool {
+        self.setting(&format!("index.blocks.{block}")) == Some("true")
+    }
 }
 
 impl From<StreamRow> for StreamRecord {
@@ -103,6 +120,9 @@ impl From<StreamRow> for StreamRecord {
             mapping: r.mapping,
             retention_hours: r.retention_hours,
             mode: r.mode,
+            settings: r.settings,
+            closed: r.closed,
+            created_ms: r.created_ms,
         }
     }
 }

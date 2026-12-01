@@ -545,7 +545,33 @@ async fn handle_bulk_local(
             }
         }
     }
-    let items = kept;
+    // Closed indices and write blocks refuse items the way OpenSearch
+    // does (16.4).
+    let catalog = state.cached_catalog().await.map_err(|e| {
+        error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("metastore unavailable: {e}"))
+    })?;
+    let mut items = Vec::with_capacity(kept.len());
+    for (position, item) in kept {
+        let op = match item.action {
+            BulkAction::Delete => crate::index_state::Op::DeleteDoc,
+            _ => crate::index_state::Op::Write,
+        };
+        match catalog.state(&item.stream).check(&item.stream, op) {
+            None => items.push((position, item)),
+            Some(v) => {
+                let mut body = json!({
+                    "_index": item.stream,
+                    "status": v.status().as_u16(),
+                    "error": v.error_body(),
+                });
+                body["_id"] = if item.explicit_id { json!(item.doc_id) } else { Value::Null };
+                results.push(ItemResult {
+                    position,
+                    body: json!({ item.action.as_str(): body }),
+                });
+            }
+        }
+    }
 
     // The first `_id` write into a log-mode index promotes it to document
     // mode (Phase 16.0, decision D2b): `index`/`create` with an explicit

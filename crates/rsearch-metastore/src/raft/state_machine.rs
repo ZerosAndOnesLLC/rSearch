@@ -191,6 +191,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     | Command::RetireStream { .. }
                     | Command::EnsureStream { .. }
                     | Command::CreateIndex { .. }
+                    | Command::RolloverAlias { .. }
             )
         });
         let touches_templates = touches(|c| {

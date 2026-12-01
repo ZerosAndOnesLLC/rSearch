@@ -192,10 +192,13 @@ async fn refresh(
             return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
         }
     };
-    let targets = match resolve_targets(&streams, &aliases, expression) {
+    let targets = match resolve_targets(&streams, &aliases, expression, false) {
         Ok(targets) => targets,
         Err(missing) => return index_not_found(&missing),
     };
+    if let Some(closed) = targets.iter().find(|t| t.closed) {
+        return crate::index_state::Violation::Closed(closed.name.clone()).response();
+    }
     // A glob or list must stay inside the caller's stream scope: the
     // middleware matched the raw expression, not what it expands to.
     if let Some(axum::Extension(identity)) = &identity
@@ -240,17 +243,21 @@ async fn refresh(
 /// Expand an index expression (name, alias, comma list, globs over index
 /// and alias names, `_all`/`*`/empty for everything) against the live
 /// streams. A named index that does not exist is the error (OpenSearch's
-/// 404); a glob matching nothing is fine.
+/// 404); a glob matching nothing is fine. Wildcards skip closed indices
+/// unless `include_closed` (`expand_wildcards=all`); a closed index named
+/// outright is always kept, for the caller to refuse or act on.
 pub(crate) fn resolve_targets<'a>(
     streams: &'a [StreamRecord],
     aliases: &crate::aliases::AliasMap,
     expression: &str,
+    include_closed: bool,
 ) -> Result<Vec<&'a StreamRecord>, String> {
     let by_name = |name: &str| streams.iter().find(|s| s.name == name);
+    let wild = |s: &&StreamRecord| include_closed || !s.closed;
     let expression = expression.trim();
     let mut targets: Vec<&StreamRecord> = Vec::new();
     if expression.is_empty() || expression == "_all" || expression == "*" {
-        targets.extend(streams.iter());
+        targets.extend(streams.iter().filter(wild));
     } else {
         for part in expression
             .split(',')
@@ -261,6 +268,7 @@ pub(crate) fn resolve_targets<'a>(
                 targets.extend(
                     streams
                         .iter()
+                        .filter(wild)
                         .filter(|s| crate::auth::stream_glob_matches(part, &s.name)),
                 );
                 for record in aliases
@@ -350,6 +358,9 @@ mod tests {
             mapping: json!({}),
             retention_hours: None,
             mode: "document".to_string(),
+            settings: Default::default(),
+            closed: false,
+            created_ms: 0,
         }
     }
 
@@ -361,25 +372,25 @@ mod tests {
     fn resolves_index_expressions() {
         let streams = vec![stream("app-a"), stream("app-b"), stream("keep")];
         let none = crate::aliases::AliasMap::default();
-        assert_eq!(names(resolve_targets(&streams, &none, "keep").unwrap()), ["keep"]);
+        assert_eq!(names(resolve_targets(&streams, &none, "keep", true).unwrap()), ["keep"]);
         assert_eq!(
-            names(resolve_targets(&streams, &none, "app-*").unwrap()),
+            names(resolve_targets(&streams, &none, "app-*", true).unwrap()),
             ["app-a", "app-b"]
         );
         assert_eq!(
-            names(resolve_targets(&streams, &none, "keep,app-a,keep").unwrap()),
+            names(resolve_targets(&streams, &none, "keep,app-a,keep", true).unwrap()),
             ["app-a", "keep"]
         );
         for all in ["_all", "*", "", " "] {
             assert_eq!(
-                names(resolve_targets(&streams, &none, all).unwrap()),
+                names(resolve_targets(&streams, &none, all, true).unwrap()),
                 ["app-a", "app-b", "keep"],
                 "{all:?}"
             );
         }
-        assert!(resolve_targets(&streams, &none, "nomatch-*").unwrap().is_empty());
-        assert_eq!(resolve_targets(&streams, &none, "nope").unwrap_err(), "nope");
-        assert_eq!(resolve_targets(&streams, &none, "keep,nope").unwrap_err(), "nope");
+        assert!(resolve_targets(&streams, &none, "nomatch-*", true).unwrap().is_empty());
+        assert_eq!(resolve_targets(&streams, &none, "nope", true).unwrap_err(), "nope");
+        assert_eq!(resolve_targets(&streams, &none, "keep,nope", true).unwrap_err(), "nope");
         // Aliases resolve to their indices, by name or by glob.
         let aliases = crate::aliases::AliasMap::from_records(
             ["app-a", "app-b"]
@@ -392,11 +403,11 @@ mod tests {
                 .collect(),
         );
         assert_eq!(
-            names(resolve_targets(&streams, &aliases, "apps").unwrap()),
+            names(resolve_targets(&streams, &aliases, "apps", true).unwrap()),
             ["app-a", "app-b"]
         );
         assert_eq!(
-            names(resolve_targets(&streams, &aliases, "ap*s,keep").unwrap()),
+            names(resolve_targets(&streams, &aliases, "ap*s,keep", true).unwrap()),
             ["app-a", "app-b", "keep"]
         );
     }

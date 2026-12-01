@@ -109,6 +109,14 @@ pub(crate) enum Command {
     /// first `_id` write, Phase 16.0). Idempotent: `Bool(true)` when it
     /// changed the mode, `Bool(false)` when the stream already was one.
     PromoteStreamToDocument { name: String },
+    /// `PUT /{index}/_settings`: set (Some) or reset (None) flat
+    /// `index.*` settings on every named stream, all or none.
+    UpdateStreamSettings {
+        names: Vec<String>,
+        set: std::collections::BTreeMap<String, Option<serde_json::Value>>,
+    },
+    /// `_close` / `_open`; replies the names whose state changed.
+    SetStreamsClosed { names: Vec<String>, closed: bool },
     SetStreamRetention { name: String, retention_hours: Option<i32> },
     RetireStream { name: String },
     PurgeDeletedStreams { limit: u64 },
@@ -197,6 +205,21 @@ pub(crate) enum Command {
         mode: StreamMode,
         mapping: Option<serde_json::Value>,
         aliases: std::collections::BTreeMap<String, AliasProps>,
+        /// Flat `index.*` settings to store with the stream.
+        #[serde(default)]
+        settings: std::collections::BTreeMap<String, serde_json::Value>,
+    },
+    /// `POST /{alias}/_rollover`: create `new_index` (as `CreateIndex`)
+    /// and move the alias's write role from `old_index` to it, only if
+    /// `old_index` is still the alias's write index.
+    RolloverAlias {
+        alias: String,
+        old_index: String,
+        new_index: String,
+        mode: StreamMode,
+        mapping: Option<serde_json::Value>,
+        aliases: std::collections::BTreeMap<String, AliasProps>,
+        settings: std::collections::BTreeMap<String, serde_json::Value>,
     },
 
     // ---- templates ----
@@ -240,6 +263,9 @@ impl Command {
             Command::UpdateStreamMapping { .. } => "update_stream_mapping",
             Command::SetStreamMode { .. } => "set_stream_mode",
             Command::PromoteStreamToDocument { .. } => "promote_stream_to_document",
+            Command::UpdateStreamSettings { .. } => "update_stream_settings",
+            Command::SetStreamsClosed { .. } => "set_streams_closed",
+            Command::RolloverAlias { .. } => "rollover_alias",
             Command::SetStreamRetention { .. } => "set_stream_retention",
             Command::RetireStream { .. } => "retire_stream",
             Command::PurgeDeletedStreams { .. } => "purge_deleted_streams",

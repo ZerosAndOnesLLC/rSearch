@@ -309,6 +309,46 @@ fn nest(flat: BTreeMap<String, Value>) -> Value {
     Value::Object(root)
 }
 
+/// The flat `index.*` settings an index stores from its (composed)
+/// creation settings: the [`STORED_SETTINGS`] (the analysis chain lives
+/// in the mapping, `index.mode` and `index.retention_hours` in columns
+/// of their own).
+pub fn stored_settings(settings: &Value) -> BTreeMap<String, Value> {
+    let mut flat: BTreeMap<String, Value> = BTreeMap::new();
+    flatten(settings, String::new(), &mut flat);
+    flat.retain(|k, _| STORED_SETTINGS.contains(&k.as_str()));
+    flat
+}
+
+/// The `index.*` settings an index stores and reports as set: the ones
+/// rSearch honors (blocks, `refresh_interval`) or that are inherent to
+/// its layout (shard and replica counts). Anything else in a creation
+/// body is ignored, as it always was.
+pub const STORED_SETTINGS: &[&str] = &[
+    "index.number_of_shards",
+    "index.number_of_replicas",
+    "index.auto_expand_replicas",
+    "index.refresh_interval",
+    "index.blocks.read",
+    "index.blocks.write",
+    "index.blocks.read_only",
+    "index.blocks.read_only_allow_delete",
+    "index.blocks.metadata",
+];
+
+/// Flatten settings JSON (nested or dotted, with or without the
+/// `index.` prefix) to `index.`-prefixed keys with string values.
+pub fn flat_settings(settings: &Value) -> BTreeMap<String, Value> {
+    let mut flat: BTreeMap<String, Value> = BTreeMap::new();
+    flatten(settings, String::new(), &mut flat);
+    flat
+}
+
+/// Nest flat dotted keys into OpenSearch's nested settings JSON.
+pub fn nest_settings(flat: BTreeMap<String, Value>) -> Value {
+    nest(flat)
+}
+
 /// Lay normalized `overlay` settings over normalized `base` (key-wise).
 pub fn merge_settings(base: &Value, overlay: &Value) -> Value {
     let mut flat: BTreeMap<String, Value> = BTreeMap::new();

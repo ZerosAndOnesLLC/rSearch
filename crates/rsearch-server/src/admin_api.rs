@@ -17,6 +17,10 @@ fn err(status: StatusCode, reason: &str) -> Response {
 
 /// GET /_cat/indices — streams with published doc/size stats.
 pub async fn cat_indices(State(state): State<AppState>) -> Response {
+    let catalog = match state.cached_catalog().await {
+        Ok(catalog) => catalog,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
     match state.metastore.stream_stats().await {
         Ok(stats) => Json(
             stats
@@ -25,7 +29,7 @@ pub async fn cat_indices(State(state): State<AppState>) -> Response {
                     json!({
                         "index": s.name,
                         "health": "green",
-                        "status": "open",
+                        "status": if catalog.is_closed(&s.name) { "close" } else { "open" },
                         "docs.count": s.doc_count.to_string(),
                         "store.size": format!("{}kb", s.size_bytes / 1024),
                         "splits": s.split_count,

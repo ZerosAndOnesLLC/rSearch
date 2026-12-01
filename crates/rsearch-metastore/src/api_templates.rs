@@ -103,6 +103,7 @@ impl Metastore {
         mode: StreamMode,
         mapping: Option<serde_json::Value>,
         aliases: BTreeMap<String, AliasProps>,
+        settings: BTreeMap<String, serde_json::Value>,
     ) -> MetastoreResult<(StreamRecord, bool)> {
         match self
             .propose(Command::CreateIndex {
@@ -110,10 +111,43 @@ impl Metastore {
                 mode,
                 mapping,
                 aliases,
+                settings,
             })
             .await?
         {
             Reply::StreamCreated(row, created) => Ok((row.into(), created)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// `POST /{alias}/_rollover`: create `new_index` (with everything
+    /// `PUT /{index}` resolved) and move `alias`'s write role to it, only
+    /// if `old_index` is still its write index. `Rejected` carries
+    /// OpenSearch's errors (missing alias, no write index, name taken).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rollover_alias(
+        &self,
+        alias: &str,
+        old_index: &str,
+        new_index: &str,
+        mode: StreamMode,
+        mapping: Option<serde_json::Value>,
+        aliases: BTreeMap<String, AliasProps>,
+        settings: BTreeMap<String, serde_json::Value>,
+    ) -> MetastoreResult<StreamRecord> {
+        match self
+            .propose(Command::RolloverAlias {
+                alias: alias.to_string(),
+                old_index: old_index.to_string(),
+                new_index: new_index.to_string(),
+                mode,
+                mapping,
+                aliases,
+                settings,
+            })
+            .await?
+        {
+            Reply::StreamCreated(row, _) => Ok(row.into()),
             other => Err(unexpected(other)),
         }
     }
