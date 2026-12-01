@@ -518,7 +518,7 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       `index`/`create` with `_id`, `_update`, `delete`) promotes a log-mode
       stream to document mode (Raft command, worker rebinds; docs already in
       log splits stay id-less).
-- [ ] 16.1 Multi-index search: `GET/POST /_search` and `/_count` (all
+- [x] 16.1 Multi-index search: `GET/POST /_search` and `/_count` (all
       indices), `a,b/_search`, globs matching >1 stream, `_all`; per-stream
       fan-out merged with the existing split merge (sort/aggs/scroll/
       search_after across streams); auth re-check per expanded stream;
@@ -545,7 +545,8 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
 - [ ] 16.6 Search surface: point-in-time (`POST /{index}/_search/point_in_time`,
       `DELETE /_search/point_in_time[/_all]`, `pit` in search: a pinned split
       set, like scroll), `_validate/query`, `_field_caps`,
-      `_mapping/field/{fields}`, `_search_shards`, `_rank_eval`, `filters`
+      `_mapping/field/{fields}`, `_search_shards`, `_rank_eval`, `filter_path`
+      response filtering (every API), `filters`
       aggregation (many bodies → the filter-agg builder from PR #96).
 - [ ] 16.7 Templates/scripts: stored scripts (`_scripts/{id}`,
       `_script_context`, `_script_language`), `_search/template`,

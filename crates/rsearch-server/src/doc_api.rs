@@ -317,7 +317,8 @@ pub async fn delete_by_query(
             break;
         }
         let request = SearchRequest {
-            stream: index.clone(),
+            streams: vec![index.clone()],
+            ignore_unavailable: false,
             query: query.clone(),
             from: 0,
             size: DELETE_BY_QUERY_PAGE,

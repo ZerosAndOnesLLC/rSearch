@@ -50,6 +50,8 @@ pub fn router(state: AppState) -> Router {
             "/{index}/_search",
             post(search_api::search).get(search_api::search),
         )
+        .route("/_search", post(search_api::search_all).get(search_api::search_all))
+        .route("/_count", post(search_api::count_all).get(search_api::count_all))
         .route("/_msearch", post(search_api::msearch).get(search_api::msearch))
         .route(
             "/{index}/_msearch",

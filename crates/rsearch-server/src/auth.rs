@@ -217,7 +217,8 @@ fn classify(method: &str, path: &str) -> Action {
         ("GET" | "HEAD", [index, "_doc", _]) | ("GET", [index, "_source", _]) => {
             Action::Search(Some(index.to_string()))
         }
-        // Search / read
+        // Search / read. The all-index forms need global search access.
+        ("GET" | "POST", ["_search"]) | ("GET" | "POST", ["_count"]) => Action::Search(None),
         (_, [index, "_search"]) | (_, [index, "_count"]) => {
             Action::Search(Some(index.to_string()))
         }
