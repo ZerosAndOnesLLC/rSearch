@@ -106,20 +106,19 @@ fn run_metastore_tool(op: MetastoreOp, config: &RsearchConfig) -> anyhow::Result
         },
         MetastoreOp::ForceNewCluster { yes } => {
             anyhow::ensure!(yes, "force-new-cluster creates a new cluster identity; re-run with --yes");
+            // Applies the surviving log, then the node starts a new cluster
+            // in safe mode.
             rsearch_metastore::offline::force_new_cluster(&meta_dir)?;
             println!(
-                "{} will form a new single-voter cluster on its next start. Wipe <data_dir>/meta on \
-                 every other node and restart them with cluster.seed_nodes pointing here; promote \
-                 control nodes with POST /_rsearch/cluster/voters/<id>.",
+                "{} will form a new single-voter cluster on its next start, in safe mode. Wipe \
+                 <data_dir>/meta on every other node and restart them with cluster.seed_nodes \
+                 pointing here; then set the voters (PUT /_rsearch/cluster/voters) and, once every \
+                 node has rejoined, leave safe mode (DELETE /_rsearch/cluster/safe_mode).",
                 meta_dir.display()
             );
         }
         MetastoreOp::Restore { snapshot, yes } => {
-            if meta_dir.join("state.redb").exists() {
-                anyhow::ensure!(yes, "{} already has metastore state; re-run with --yes to replace it", meta_dir.display());
-                std::fs::remove_dir_all(&meta_dir)?;
-            }
-            rsearch_metastore::offline::restore(&meta_dir, &snapshot)?;
+            rsearch_metastore::offline::restore(&meta_dir, &snapshot, yes)?;
             println!(
                 "restored {} from {}. The node starts a new cluster in safe mode (no GC, \
                  retention, merges or orphan sweeps) and re-registers newer split files; check \
@@ -202,7 +201,10 @@ async fn main() -> anyhow::Result<()> {
         backup_keep: config.metastore.backup_keep,
     };
     let swap = meta_rpc::SwapRouter::new(meta_rpc::starting_router(meta_rpc::router(meta_state.clone())));
-    let server = spawn_http(&config, swap.app()).await?;
+    let app = swap
+        .app()
+        .layer(axum::middleware::map_response(routes::method_not_allowed_body));
+    let server = spawn_http(&config, app).await?;
 
     let data_dir = PathBuf::from(&config.node.data_dir);
     let metastore = Metastore::open(

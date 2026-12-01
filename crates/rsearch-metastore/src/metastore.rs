@@ -172,6 +172,7 @@ impl Metastore {
             now_ms: Self::now_ms(),
             fence_term: None,
             cmd,
+            req_id: None,
         };
         let reply = self.inner.node.write(req, self.inner.write_timeout).await?;
         Ok(reply.into_result()?)
@@ -183,6 +184,7 @@ impl Metastore {
             now_ms: Self::now_ms(),
             fence_term: Some(guard.term),
             cmd,
+            req_id: None,
         };
         let reply = self.inner.node.write(req, self.inner.write_timeout).await?;
         Ok(reply.into_result()?)

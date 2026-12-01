@@ -93,8 +93,13 @@ pub struct SearchAfter {
 /// A parsed `_search` request body.
 #[derive(Debug)]
 pub struct SearchRequest {
-    /// Stream (index) the search runs against.
-    pub stream: String,
+    /// Streams (indices) the search runs against, already expanded from
+    /// the index expression (names, lists, globs, `_all`). Empty searches
+    /// nothing: OpenSearch's answer for a glob that matches no index.
+    pub streams: Vec<String>,
+    /// Skip a named stream that does not exist instead of failing with
+    /// `index_not_found` (OpenSearch's `ignore_unavailable`).
+    pub ignore_unavailable: bool,
     /// ES query DSL clause; defaults to `match_all`.
     pub query: Value,
     /// Result offset (pagination); from+size is capped at 10k.
@@ -223,7 +228,8 @@ impl SearchRequest {
             .map(|s| !matches!(s, Value::Bool(false)))
             .unwrap_or(true);
         Ok(Self {
-            stream: stream.to_string(),
+            streams: vec![stream.to_string()],
+            ignore_unavailable: false,
             query,
             from,
             size,
@@ -248,6 +254,42 @@ enum SortPlan {
     },
     /// Field clauses collected by [`FieldSortCollector`].
     Fields(Arc<FieldSortPlan>),
+}
+
+/// One stream's share of a search: everything that follows its mapping.
+struct StreamPlan {
+    cached: Arc<CachedStream>,
+    /// The request's aggregations with fields rewritten for this stream.
+    aggregations: Option<Aggregations>,
+    /// Document-mode tombstones (None when there are none).
+    tombstones: Option<Arc<Vec<Tombstone>>>,
+    /// Sort resolved against this stream's mapping and dynamic fields.
+    sort: SortPlan,
+}
+
+/// The `_shards` section: one entry per split searched, plus one failed
+/// entry per stream the sort could not resolve on (OpenSearch reports
+/// those as `query_shard_exception` shard failures).
+fn shards_json(searched: usize, failures: &[(String, SearchError)]) -> Value {
+    let mut shards = json!({
+        "total": searched + failures.len(),
+        "successful": searched,
+        "skipped": 0,
+        "failed": failures.len(),
+    });
+    if !failures.is_empty() {
+        shards["failures"] = failures
+            .iter()
+            .map(|(index, e)| {
+                json!({
+                    "shard": 0,
+                    "index": index,
+                    "reason": {"type": "query_shard_exception", "reason": e.to_string(), "index": index},
+                })
+            })
+            .collect();
+    }
+    shards
 }
 
 /// A fetched page document: (page position, stored `_id`, `_seq`,
@@ -569,7 +611,8 @@ impl SearchService {
         let mut out: HashMap<String, FoundDocument> = HashMap::new();
         for chunk in ids.chunks(CHUNK) {
             let request = SearchRequest {
-                stream: stream.to_string(),
+                streams: vec![stream.to_string()],
+                ignore_unavailable: false,
                 query: json!({"ids": {"values": chunk}}),
                 from: 0,
                 size: MAX_RESULT_WINDOW,
@@ -599,52 +642,37 @@ impl SearchService {
         Ok(out)
     }
 
-    /// Execute a search and return the full ES-shaped response body.
-    pub async fn search(&self, request: SearchRequest) -> SearchResult<Value> {
-        use futures::stream::{self, StreamExt};
-
-        let started = Instant::now();
-        let cached = self.stream_schema(&request.stream).await?;
-        let stream = &cached.record;
+    /// Resolve one stream's share of `request`. The inner `Err` is a sort
+    /// that cannot resolve on this stream (a per-shard failure when other
+    /// streams are searched too); the outer one fails the whole request.
+    async fn stream_plan(
+        &self,
+        cached: Arc<CachedStream>,
+        request: &SearchRequest,
+    ) -> SearchResult<Result<StreamPlan, String>> {
         let schema = cached.schema.clone();
-
-        let (t_start, t_end) = extract_time_bounds(&request.query);
-        let splits = self
-            .metastore
-            .splits_for_query(stream.id, t_start, t_end, MAX_QUERY_SPLITS as i64 + 1)
-            .await?;
-        if splits.len() > MAX_QUERY_SPLITS {
-            return Err(SearchError::BadRequest(format!(
-                "query spans more than {MAX_QUERY_SPLITS} splits; narrow the time range"
-            )));
-        }
-
-        // Rewrite/parse aggregations once, share across splits via Arc.
-        let aggs_json = request
-            .aggs
-            .as_ref()
-            .map(|aggs| rewrite_agg_fields(&schema, aggs));
-        let aggregations: Option<Aggregations> = match &aggs_json {
-            Some(json) => Some(
-                serde_json::from_value(json.clone())
-                    .map_err(|e| SearchError::BadRequest(format!("invalid aggregations: {e}")))?,
-            ),
+        let aggregations: Option<Aggregations> = match &request.aggs {
+            Some(aggs) => {
+                let json = rewrite_agg_fields(&schema, &crate::filter_agg::placeholder_filters(aggs));
+                Some(
+                    serde_json::from_value(json)
+                        .map_err(|e| SearchError::BadRequest(format!("invalid aggregations: {e}")))?,
+                )
+            }
             None => None,
         };
-
         // Document-mode streams hide tombstoned versions; the list is
-        // shared by every split's incremental application below.
-        let tombstones: Option<Arc<Vec<Tombstone>>> = if stream.is_document_mode() {
-            let list = self.tombstones_for(stream.id).await?;
+        // shared by every split's incremental application.
+        let tombstones = if cached.record.is_document_mode() {
+            let list = self.tombstones_for(cached.record.id).await?;
             (!list.is_empty()).then_some(list)
         } else {
             None
         };
-
         // Resolve the sort against the stream (mapping + dynamic field
         // inventory) before any split is opened, so an unsortable field
         // is a 400 with OpenSearch's message and a cursor is typed.
-        let plan = match &request.sort {
+        let sort = match &request.sort {
             SortSpec::Timestamp { desc } => SortPlan::Timestamp {
                 desc: *desc,
                 cursor: request.search_after,
@@ -662,7 +690,11 @@ impl SearchService {
                 } else {
                     Arc::new(Default::default())
                 };
-                let resolved = resolve_sort(fields, &schema, &inventory)?;
+                let resolved = match resolve_sort(fields, &schema, &inventory) {
+                    Ok(resolved) => resolved,
+                    Err(SearchError::BadRequest(reason)) => return Ok(Err(reason)),
+                    Err(e) => return Err(e),
+                };
                 let cursor = match &request.search_after_values {
                     Some(values) => Some(FieldCursor::parse(values, &resolved)?),
                     None => None,
@@ -673,6 +705,88 @@ impl SearchService {
                 }))
             }
         };
+        Ok(Ok(StreamPlan {
+            cached,
+            aggregations,
+            tombstones,
+            sort,
+        }))
+    }
+
+    /// Execute a search and return the full ES-shaped response body.
+    pub async fn search(&self, request: SearchRequest) -> SearchResult<Value> {
+        use futures::stream::{self, StreamExt};
+
+        let started = Instant::now();
+
+        // One plan per stream: schema, sort, aggregations and tombstones
+        // all follow that stream's mapping. A stream whose sort cannot
+        // resolve (no mapping for the field) is OpenSearch's per-shard
+        // failure when other streams can still answer.
+        let mut plans: Vec<StreamPlan> = Vec::with_capacity(request.streams.len());
+        let mut failures: Vec<(String, SearchError)> = Vec::new();
+        for name in &request.streams {
+            let cached = match self.stream_schema(name).await {
+                Ok(cached) => cached,
+                Err(SearchError::Metastore(rsearch_metastore::MetastoreError::StreamNotFound(_)))
+                    if request.ignore_unavailable =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match self.stream_plan(cached, &request).await? {
+                Ok(plan) => plans.push(plan),
+                Err(reason) if request.streams.len() > 1 => {
+                    failures.push((name.clone(), SearchError::BadRequest(reason)));
+                }
+                Err(reason) => return Err(SearchError::BadRequest(reason)),
+            }
+        }
+        if plans.is_empty() {
+            if let Some((_, e)) = failures.into_iter().next() {
+                return Err(e);
+            }
+            // Nothing to search (a glob matching no index): OpenSearch's
+            // empty response, without an aggregations section.
+            return Ok(json!({
+                "took": started.elapsed().as_millis() as u64,
+                "timed_out": false,
+                "_shards": {"total": 0, "successful": 0, "skipped": 0, "failed": 0},
+                "hits": {
+                    "total": {"value": 0, "relation": "eq"},
+                    "max_score": 0.0,
+                    "hits": [],
+                },
+            }));
+        }
+
+        let (t_start, t_end) = extract_time_bounds(&request.query);
+        // Every stream's splits in one list; `split_stream[i]` is the plan
+        // split `i` belongs to.
+        let mut splits: Vec<rsearch_metastore::SplitRecord> = Vec::new();
+        let mut split_stream: Vec<usize> = Vec::new();
+        for (idx, plan) in plans.iter().enumerate() {
+            let remaining = (MAX_QUERY_SPLITS + 1).saturating_sub(splits.len());
+            let found = self
+                .metastore
+                .splits_for_query(plan.cached.record.id, t_start, t_end, remaining as i64)
+                .await?;
+            split_stream.extend(std::iter::repeat_n(idx, found.len()));
+            splits.extend(found);
+            if splits.len() > MAX_QUERY_SPLITS {
+                return Err(SearchError::BadRequest(format!(
+                    "query spans more than {MAX_QUERY_SPLITS} splits; narrow the time range"
+                )));
+            }
+        }
+        // `filter` aggregations compile their DSL per split (see filter_agg).
+        let filter_aggs: Option<Arc<Value>> = request
+            .aggs
+            .as_ref()
+            .filter(|aggs| crate::filter_agg::has_filters(aggs))
+            .map(|aggs| Arc::new(aggs.clone()));
+        let has_aggs = request.aggs.is_some();
 
         let fetch_limit = request.from + request.size;
         let query = Arc::new(request.query.clone());
@@ -698,7 +812,11 @@ impl SearchService {
             .map(|(idx, split)| {
                 let this = &*self;
                 let query = query.clone();
-                let aggregations = aggregations.clone();
+                let stream_plan = &plans[split_stream[idx]];
+                let aggregations = stream_plan.aggregations.clone();
+                let tombstones = &stream_plan.tombstones;
+                let plan = &stream_plan.sort;
+                let filter_aggs = filter_aggs.clone();
                 let counted = counted.clone();
                 let split_id = split.split_id.clone();
                 let storage_key = split.storage_key.clone();
@@ -732,12 +850,13 @@ impl SearchService {
                     _ => false,
                 };
                 let plan = plan.clone();
+                let has_aggs = aggregations.is_some();
                 async move {
                     let skip_count = match track {
                         Some(cap) => counted.load(Ordering::Relaxed) >= cap,
                         None => false,
                     };
-                    if outside_cursor && skip_count && aggregations.is_none() {
+                    if outside_cursor && skip_count && !has_aggs {
                         return Ok(SplitOutcome {
                             count: 0,
                             count_is_lower_bound: true,
@@ -756,6 +875,7 @@ impl SearchService {
                             &reader,
                             &query,
                             aggregations,
+                            filter_aggs.as_deref(),
                             fetch_limit,
                             &plan,
                             outside_cursor,
@@ -798,7 +918,10 @@ impl SearchService {
         // — legacy docs without one sort as -1), then split index and doc
         // for determinism — so equal timestamps page deterministically
         // (L8) and cursors resume at the same global position (issue #52).
-        let field_orders = match &plan {
+        // Direction and missing placement are per request, the same in
+        // every stream's plan.
+        let plan = &plans[0].sort;
+        let field_orders = match plan {
             SortPlan::Fields(plan) => Some(plan.orders()),
             SortPlan::Timestamp { .. } => None,
         };
@@ -848,11 +971,11 @@ impl SearchService {
         // only for the final page, grouped by split so each reader is used
         // once (H4).
         let page_entries = self
-            .fetch_page_sources(&splits, &page, &request.stream, request.include_source, &plan)
+            .fetch_page_sources(&splits, &split_stream, &plans, &page, request.include_source)
             .await?;
 
-        let merged_aggs = match (&aggregations, &aggs_json) {
-            (Some(aggs), Some(_)) => {
+        let merged_aggs = match (&plans[0].aggregations, &request.aggs) {
+            (Some(aggs), Some(aggs_request)) if has_aggs => {
                 let mut fused: Option<IntermediateAggregationResults> = None;
                 for outcome in outcomes {
                     if let Some(intermediate) = outcome.aggs {
@@ -874,9 +997,7 @@ impl SearchService {
                 };
                 final_result.map(|r| {
                     let mut value = serde_json::to_value(r).unwrap_or(Value::Null);
-                    if let Some(request) = &aggs_json {
-                        fix_date_histogram_keys(request, &mut value);
-                    }
+                    fix_date_histogram_keys(aggs_request, &mut value);
                     value
                 })
             }
@@ -887,12 +1008,7 @@ impl SearchService {
         let mut response = json!({
             "took": started.elapsed().as_millis() as u64,
             "timed_out": false,
-            "_shards": {
-                "total": splits.len(),
-                "successful": splits.len(),
-                "skipped": 0,
-                "failed": 0,
-            },
+            "_shards": shards_json(splits.len(), &failures),
             "hits": {
                 "total": {"value": total, "relation": relation},
                 "max_score": Value::Null,
@@ -913,10 +1029,10 @@ impl SearchService {
     async fn fetch_page_sources(
         &self,
         splits: &[rsearch_metastore::SplitRecord],
+        split_stream: &[usize],
+        plans: &[StreamPlan],
         page: &[SplitHit],
-        stream: &str,
         include_source: bool,
-        plan: &SortPlan,
     ) -> SearchResult<Vec<Value>> {
         use futures::stream::{self, StreamExt};
 
@@ -990,7 +1106,8 @@ impl SearchService {
                         .and_then(|s| serde_json::from_str(s).ok())
                         .unwrap_or(Value::Null)
                 });
-                hit_envelope(hit, splits, stream, id, seq, source, plan)
+                let plan = &plans[split_stream[hit.split_idx]];
+                hit_envelope(hit, splits, &plan.cached.record.name, id, seq, source, &plan.sort)
             })
             .collect())
     }
@@ -1129,7 +1246,8 @@ fn top_sort_key_collector(
 fn search_one_split(
     reader: &SplitReader,
     query_json: &Value,
-    aggregations: Option<Aggregations>,
+    mut aggregations: Option<Aggregations>,
+    filter_aggs: Option<&Value>,
     fetch_limit: usize,
     plan: &SortPlan,
     page_outside_cursor: bool,
@@ -1143,9 +1261,13 @@ fn search_one_split(
     // Translate against the split's own schema: field ordinals follow the
     // mapping the split was built with, which can differ from the stream's
     // current mapping (PUT /{index} after the split was written).
-    let mut query = translate_query(index, reader.mapped_schema(), query_json, &|| {
-        Ok(reader.dynamic_string_paths()?.to_vec())
-    })?;
+    let dynamic_paths = || Ok(reader.dynamic_string_paths()?.to_vec());
+    let mut query = translate_query(index, reader.mapped_schema(), query_json, &dynamic_paths)?;
+    if let (Some(aggs), Some(request)) = (aggregations.as_mut(), filter_aggs) {
+        crate::filter_agg::attach_filters(aggs, request, &mut |filter| {
+            translate_query(index, reader.mapped_schema(), filter, &dynamic_paths)
+        })?;
+    }
     // Tombstoned versions are excluded inside the query so every collector
     // (top-k, Count, aggregations) agrees; the doc_count shortcut below
     // subtracts them instead of scanning.

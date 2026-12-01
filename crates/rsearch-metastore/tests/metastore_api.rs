@@ -537,14 +537,14 @@ async fn backup_restore_and_force_new_cluster() {
         ms.wait_ready(Duration::from_secs(10)).await.unwrap();
         assert_ne!(ms.cluster_status().cluster_uuid, uuid_before, "a new cluster id");
         assert!(ms.get_stream("after-backup").await.is_ok());
-        assert!(!ms.safe_mode().await.unwrap());
+        assert!(ms.safe_mode().await.unwrap(), "force-new-cluster starts in safe mode");
         ms.ensure_stream("post-recovery").await.unwrap();
         ms.shutdown().await;
     }
 
     // Every voter lost: restore the older backup into a fresh directory.
     let fresh = tempfile::tempdir().unwrap();
-    rsearch_metastore::offline::restore(&fresh.path().join("meta"), &backup).unwrap();
+    rsearch_metastore::offline::restore(&fresh.path().join("meta"), &backup, false).unwrap();
     let ms = open_at(fresh.path()).await;
     assert!(ms.get_stream("before-backup").await.is_ok());
     assert!(ms.get_stream("after-backup").await.is_err(), "newer than the backup");

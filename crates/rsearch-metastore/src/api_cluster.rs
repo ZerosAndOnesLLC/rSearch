@@ -74,6 +74,7 @@ enum AdminOp {
     Promote(String),
     Demote(String),
     Remove(String),
+    SetVoters(Vec<String>),
 }
 
 impl Metastore {
@@ -193,6 +194,13 @@ impl Metastore {
         self.admin(AdminOp::Demote(node_id.to_string())).await
     }
 
+    /// Replace the whole voter set in one membership change (odd count
+    /// required; every id must already be a member). The way to grow
+    /// 1 -> 3 voters or replace a dead voter in one step.
+    pub async fn set_voters(&self, voters: &[String]) -> MetastoreResult<()> {
+        self.admin(AdminOp::SetVoters(voters.to_vec())).await
+    }
+
     /// Remove a node from the Raft membership entirely.
     pub async fn remove_member(&self, node_id: &str) -> MetastoreResult<()> {
         self.admin(AdminOp::Remove(node_id.to_string())).await
@@ -224,18 +232,26 @@ impl Metastore {
                     return Err(MetastoreError::Invalid(format!("node '{id}' is not a cluster member")));
                 }
                 voters.insert(id);
-                self.inner.node.set_voters(voters).await
+                self.inner.node.set_voters(voters, false).await
             }
             AdminOp::Demote(id) => {
                 voters.remove(&id);
-                self.inner.node.set_voters(voters).await
+                self.inner.node.set_voters(voters, false).await
             }
             AdminOp::Remove(id) => {
                 if voters.contains(&id) {
                     voters.remove(&id);
-                    self.inner.node.set_voters(voters).await?;
+                    self.inner.node.set_voters(voters, false).await?;
                 }
                 self.inner.node.remove_node(&id).await
+            }
+            AdminOp::SetVoters(ids) => {
+                for id in &ids {
+                    if !status.learners.contains(id) && !voters.contains(id) {
+                        return Err(MetastoreError::Invalid(format!("node '{id}' is not a cluster member")));
+                    }
+                }
+                self.inner.node.set_voters(ids.into_iter().collect(), true).await
             }
         }
     }

@@ -103,12 +103,28 @@ impl StateStore {
     /// database is built beside the live one, fsynced, then renamed over
     /// it, so a crash leaves either the old or the new state, never a mix.
     pub(crate) fn import(&self, src: &Path) -> StoreResult<()> {
+        self.import_checked(src, |_| Ok(()))
+    }
+
+    /// [`Self::import`], running `check` on the loaded copy before it
+    /// replaces the live state: a failed check leaves the state untouched.
+    pub(crate) fn import_checked(
+        &self,
+        src: &Path,
+        check: impl FnOnce(&ReadTransaction) -> StoreResult<()>,
+    ) -> StoreResult<()> {
         let tmp = self.path.with_extension("redb.installing");
         let _ = std::fs::remove_file(&tmp);
-        {
+        let loaded = (|| {
             let db = Database::create(&tmp)?;
             create_tables(&db)?;
             load_snapshot(&db, src)?;
+            let txn = db.begin_read()?;
+            check(&txn)
+        })();
+        if let Err(e) = loaded {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
         // Hold the write lock across rename + reopen so no reader opens
         // the half-swapped path.

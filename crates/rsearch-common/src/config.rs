@@ -61,15 +61,59 @@ pub struct ClusterConfig {
     /// Advertised addresses of existing cluster members. An empty node
     /// joins through them (and initial voters find each other with them).
     /// Env: comma-separated.
+    #[serde(deserialize_with = "string_list")]
     pub seed_nodes: Vec<String>,
     /// Node ids that form a brand-new cluster as its first Raft voters
     /// (1, 3 or 5 control-role nodes). Read only by a node with no
     /// metastore state yet; like OpenSearch's
     /// `cluster.initial_cluster_manager_nodes`. Env: comma-separated.
+    #[serde(deserialize_with = "string_list")]
     pub initial_voters: Vec<String>,
     /// Form a single-node cluster on an empty node (dev / single box).
     /// Never set this on a node meant to join an existing cluster.
     pub bootstrap_single_node: bool,
+}
+
+/// A list of strings from a TOML array or a comma-separated (env) string;
+/// items are trimmed and empties dropped. Env values parse as numbers or
+/// bools when they look like one (`try_parsing`), so scalars of any type
+/// are accepted and stringified — a lone node id `1` stays `"1"`.
+fn string_list<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scalar {
+        S(String),
+        I(i64),
+        U(u64),
+        F(f64),
+        B(bool),
+    }
+    impl Scalar {
+        fn text(self) -> String {
+            match self {
+                Scalar::S(s) => s,
+                Scalar::I(v) => v.to_string(),
+                Scalar::U(v) => v.to_string(),
+                Scalar::F(v) => v.to_string(),
+                Scalar::B(v) => v.to_string(),
+            }
+        }
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        List(Vec<Scalar>),
+        One(Scalar),
+    }
+    let items: Vec<String> = match Raw::deserialize(d)? {
+        Raw::List(v) => v.into_iter().map(Scalar::text).collect(),
+        Raw::One(s) => s.text().split(',').map(str::to_string).collect(),
+    };
+    Ok(items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
 }
 
 impl ClusterConfig {
@@ -601,9 +645,6 @@ impl RsearchConfig {
                 .prefix_separator("_")
                 .separator("__")
                 .try_parsing(true)
-                .list_separator(",")
-                .with_list_parse_key("cluster.seed_nodes")
-                .with_list_parse_key("cluster.initial_voters")
                 // Feed a pre-filtered env map so stray RSEARCH_-prefixed
                 // vars that don't target a known section (RSEARCH_TEST_*,
                 // RSEARCH_HOME, …) never reach deny_unknown_fields (M14).
@@ -727,13 +768,24 @@ mod tests {
     fn cluster_lists_parse_from_env() {
         temp_env::with_vars(
             [
-                ("RSEARCH_CLUSTER__SEED_NODES", Some("http://a:9200,http://b:9200")),
-                ("RSEARCH_CLUSTER__INITIAL_VOTERS", Some("a,b,c")),
+                ("RSEARCH_CLUSTER__SEED_NODES", Some("http://a:9200, http://b:9200,")),
+                ("RSEARCH_CLUSTER__INITIAL_VOTERS", Some(" a, b ,c")),
             ],
             || {
                 let cfg = RsearchConfig::load(None).unwrap();
                 assert_eq!(cfg.cluster.seed_nodes, ["http://a:9200", "http://b:9200"]);
                 assert_eq!(cfg.cluster.initial_voters, ["a", "b", "c"]);
+            },
+        );
+        temp_env::with_vars(
+            [
+                ("RSEARCH_CLUSTER__SEED_NODES", Some("")),
+                ("RSEARCH_CLUSTER__INITIAL_VOTERS", Some("1")),
+            ],
+            || {
+                let cfg = RsearchConfig::load(None).unwrap();
+                assert!(cfg.cluster.seed_nodes.is_empty());
+                assert_eq!(cfg.cluster.initial_voters, ["1"]);
             },
         );
     }

@@ -140,29 +140,48 @@ fn reply(result: Result<Vec<u8>, RpcFailure>) -> Response {
     }
 }
 
+/// Buffered RPC bodies (Raft append batches, forwarded writes) are capped;
+/// snapshot and backup uploads stream to disk instead.
+const MAX_RPC_BODY: usize = 256 << 20;
+
 /// The metastore RPC endpoints, usable before the node's other routes.
+/// The cluster-token check runs as middleware, before any body is read.
 pub fn router(state: MetaRpcState) -> Router {
-    Router::new()
-        .route("/_rsearch/internal/raft/snapshot", post(snapshot))
-        .route("/_rsearch/internal/meta/backup", post(backup))
-        .route("/_rsearch/internal/debug/dump", get(debug_dump))
-        .route("/_rsearch/internal/debug/get", get(debug_get))
+    let buffered = Router::new()
         .route("/_rsearch/internal/raft/{kind}", post(raft_rpc))
         .route("/_rsearch/internal/meta/{kind}", post(meta_rpc))
-        // Raft append batches can be large; snapshots stream to disk.
-        .layer(axum::extract::DefaultBodyLimit::disable())
+        .route("/_rsearch/internal/debug/dump", get(debug_dump))
+        .route("/_rsearch/internal/debug/get", get(debug_get))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_RPC_BODY));
+    let streamed = Router::new()
+        .route("/_rsearch/internal/raft/snapshot", post(snapshot))
+        .route("/_rsearch/internal/meta/backup", post(backup))
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    buffered
+        .merge(streamed)
+        // route_layer, not layer: a plain layer also wraps the fallback, so
+        // once this router is merged into the API router every unknown path
+        // would answer 401 instead of the API's 404.
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token))
         .with_state(state)
+}
+
+async fn require_token(
+    State(state): State<MetaRpcState>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match authorize(&state, request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(r) => r,
+    }
 }
 
 async fn raft_rpc(
     State(state): State<MetaRpcState>,
     Path(kind): Path<String>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = authorize(&state, &headers) {
-        return r;
-    }
     let ms = match metastore(&state) {
         Ok(ms) => ms,
         Err(r) => return r,
@@ -176,12 +195,8 @@ async fn raft_rpc(
 async fn meta_rpc(
     State(state): State<MetaRpcState>,
     Path(kind): Path<String>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = authorize(&state, &headers) {
-        return r;
-    }
     let ms = match metastore(&state) {
         Ok(ms) => ms,
         Err(r) => return r,
@@ -194,10 +209,7 @@ async fn meta_rpc(
 
 /// Streamed snapshot upload: `u32 header length, header, data…`. The data
 /// goes straight to a file in the metastore's inbox.
-async fn snapshot(State(state): State<MetaRpcState>, headers: HeaderMap, request: Request) -> Response {
-    if let Err(r) = authorize(&state, &headers) {
-        return r;
-    }
+async fn snapshot(State(state): State<MetaRpcState>, request: Request) -> Response {
     let ms = match metastore(&state) {
         Ok(ms) => ms,
         Err(r) => return r,
@@ -220,10 +232,7 @@ struct DebugQuery {
 
 /// GET /_rsearch/internal/debug/dump[?table=T] — this node's replica as
 /// JSON lines (cluster-token auth; for scripts and operators).
-async fn debug_dump(State(state): State<MetaRpcState>, headers: HeaderMap, Query(q): Query<DebugQuery>) -> Response {
-    if let Err(r) = authorize(&state, &headers) {
-        return r;
-    }
+async fn debug_dump(State(state): State<MetaRpcState>, Query(q): Query<DebugQuery>) -> Response {
     let ms = match metastore(&state) {
         Ok(ms) => ms,
         Err(r) => return r,
@@ -242,10 +251,7 @@ async fn debug_dump(State(state): State<MetaRpcState>, headers: HeaderMap, Query
 }
 
 /// GET /_rsearch/internal/debug/get?table=T&key=K — one replica row.
-async fn debug_get(State(state): State<MetaRpcState>, headers: HeaderMap, Query(q): Query<DebugQuery>) -> Response {
-    if let Err(r) = authorize(&state, &headers) {
-        return r;
-    }
+async fn debug_get(State(state): State<MetaRpcState>, Query(q): Query<DebugQuery>) -> Response {
     let ms = match metastore(&state) {
         Ok(ms) => ms,
         Err(r) => return r,
@@ -261,10 +267,7 @@ async fn debug_get(State(state): State<MetaRpcState>, headers: HeaderMap, Query(
 }
 
 /// Streamed backup push from the leader: same framing as snapshots.
-async fn backup(State(state): State<MetaRpcState>, headers: HeaderMap, request: Request) -> Response {
-    if let Err(r) = authorize(&state, &headers) {
-        return r;
-    }
+async fn backup(State(state): State<MetaRpcState>, request: Request) -> Response {
     let ms = match metastore(&state) {
         Ok(ms) => ms,
         Err(r) => return r,
@@ -360,4 +363,53 @@ pub fn starting_router(rpc: Router) -> Router {
             })),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(token: Option<&str>) -> MetaRpcState {
+        MetaRpcState {
+            metastore: Arc::new(OnceLock::new()),
+            token_digest: token.map(crypto::token_digest),
+            backup_dir: PathBuf::from("unused"),
+            backup_keep: 1,
+        }
+    }
+
+    async fn status(app: &Router, method: &str, uri: &str, token: Option<&str>) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header(INTERNAL_TOKEN_HEADER, t);
+        }
+        app.clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn token_check_does_not_capture_unknown_paths() {
+        for token in [None, Some("secret")] {
+            let app = Router::new()
+                .route("/known", get(|| async { "ok" }))
+                .merge(router(state(token)));
+            for uri in ["/a/b", "/idx/_alias/x", "/_scripts/s", "/_rsearch/nope"] {
+                assert_eq!(status(&app, "PUT", uri, None).await, StatusCode::NOT_FOUND, "{uri}");
+            }
+            assert_eq!(status(&app, "GET", "/known", None).await, StatusCode::OK);
+            assert_eq!(
+                status(&app, "POST", "/_rsearch/internal/meta/x", None).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // A valid token passes the check (the metastore is not open yet).
+        let app = router(state(Some("secret")));
+        assert_eq!(
+            status(&app, "POST", "/_rsearch/internal/meta/x", Some("secret")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }

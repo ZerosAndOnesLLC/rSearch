@@ -101,6 +101,9 @@ async fn handle_bulk(
     body: String,
     refresh: bool,
 ) -> Response {
+    if body.is_empty() {
+        return crate::search_api::es_error(StatusCode::BAD_REQUEST, "parse_exception", "request body is required");
+    }
     match execute_bulk(state, default_index, body, refresh).await {
         Ok(result) => Json(result).into_response(),
         Err(response) => response,

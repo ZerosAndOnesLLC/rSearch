@@ -78,9 +78,11 @@ impl Metastore {
     fn seed_if_leader(&self, rows: &[NodeRow]) -> bool {
         let (is_leader, term, _) = self.inner.node.leadership();
         if is_leader {
-            self.inner
-                .liveness
-                .seed_term(term, rows.iter().map(|r| r.id.clone()));
+            self.inner.liveness.seed_term(
+                term,
+                rows.iter().map(|r| (r.id.clone(), r.last_seen_ms)),
+                Self::now_ms(),
+            );
         }
         is_leader
     }
@@ -173,6 +175,13 @@ impl Metastore {
                 other => return Err(unexpected(other)),
             },
         };
+        // A member that now advertises a different address (TLS enabled,
+        // moved host) must be dialed there by Raft too.
+        if let Some(addr) = &hb.address
+            && let Err(e) = self.inner.node.update_node_addr(&hb.node_id, addr).await
+        {
+            tracing::warn!(node = %hb.node_id, error = %e, "updating a member's address failed");
+        }
         self.maybe_touch().await;
         Ok(LivenessView {
             ages_ms: self.inner.liveness.leader_view(),
@@ -225,11 +234,25 @@ impl Metastore {
     /// 0-live-holders until the node returns or repair replaces them).
     /// Control plane: fenced. One node per command bounds each apply.
     pub async fn expire_dead_nodes(&self, guard: &LeadershipGuard, expire_after_secs: f64) -> MetastoreResult<u64> {
+        // Both views must agree: the live view (not heard this term) and the
+        // durable coarse last_seen (not seen under earlier leaders either).
+        let durable: std::collections::HashMap<String, i64> = self
+            .read(|t| read::nodes(t))
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r.last_seen_ms))
+            .collect();
+        let now = Self::now_ms();
         let dead: Vec<String> = self
             .list_nodes()
             .await?
             .into_iter()
             .filter(|n| n.heartbeat_age_secs >= expire_after_secs)
+            .filter(|n| {
+                durable
+                    .get(&n.id)
+                    .is_none_or(|seen| (now - seen) as f64 / 1000.0 >= expire_after_secs)
+            })
             .map(|n| n.id)
             .collect();
         let mut expired = 0;

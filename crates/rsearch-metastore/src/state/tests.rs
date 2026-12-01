@@ -429,3 +429,34 @@ fn snapshot_round_trips_every_table() {
     // Counters survive: the next stream id continues after the snapshot's.
     assert!(g.stream("next") > s);
 }
+
+#[test]
+fn retried_request_returns_the_first_reply_without_reapplying() {
+    use super::apply::apply_request;
+    use super::command::Request;
+    let f = fixture();
+    let req = Request {
+        now_ms: 1,
+        fence_term: None,
+        cmd: Command::UpsertUser {
+            username: "root".into(),
+            password_hash: "h".into(),
+            role: "user".into(),
+            streams: vec![],
+            admin_if_first: true,
+        },
+        req_id: Some("req-1".into()),
+    };
+    let first = f.store.write(|t| apply_request(t, &req, 1)).unwrap();
+    // The retry of the same logical write (the first's outcome was unknown)
+    // must not demote the bootstrap admin it created.
+    let retry = f.store.write(|t| apply_request(t, &req, 2)).unwrap();
+    for r in [first, retry] {
+        let Reply::User(user, true) = r else { panic!("{r:?}") };
+        assert_eq!(user.role, "admin");
+    }
+    // Remembered replies expire with PurgeExpired after the dedup window.
+    f.run(1 + super::apply::REQUEST_DEDUP_MS + 1, Command::PurgeExpired { limit: 10 });
+    let again = f.store.write(|t| apply_request(t, &req, 3)).unwrap();
+    assert!(matches!(again, Reply::User(_, false)));
+}

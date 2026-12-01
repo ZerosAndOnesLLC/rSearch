@@ -25,20 +25,39 @@ pub fn router(state: AppState) -> Router {
         .route("/_cluster/health", get(cluster_health))
         .route("/_cat/nodes", get(cat_nodes))
         .route("/_rsearch/stats", get(node_stats))
-        .route("/metrics", get(crate::metrics::metrics))
+        // GET is the Prometheus scrape; the other methods keep an index
+        // named `metrics` usable, as it is on OpenSearch.
+        .route(
+            "/metrics",
+            get(crate::metrics::metrics)
+                .put(search_api::put_metrics_index)
+                .head(search_api::head_metrics_index)
+                .delete(search_api::delete_metrics_index),
+        )
         .route(
             "/_bulk",
-            post(bulk_api::bulk_root).layer(DefaultBodyLimit::max(BULK_BODY_LIMIT)),
+            post(bulk_api::bulk_root)
+                .put(bulk_api::bulk_root)
+                .layer(DefaultBodyLimit::max(BULK_BODY_LIMIT)),
         )
         .route(
             "/{index}/_bulk",
-            post(bulk_api::bulk_index).layer(DefaultBodyLimit::max(BULK_BODY_LIMIT)),
+            post(bulk_api::bulk_index)
+                .put(bulk_api::bulk_index)
+                .layer(DefaultBodyLimit::max(BULK_BODY_LIMIT)),
         )
         .route(
             "/{index}/_search",
             post(search_api::search).get(search_api::search),
         )
-        .route("/_msearch", post(search_api::msearch))
+        .route("/_search", post(search_api::search_all).get(search_api::search_all))
+        .route("/_count", post(search_api::count_all).get(search_api::count_all))
+        .route("/_msearch", post(search_api::msearch).get(search_api::msearch))
+        .route(
+            "/{index}/_msearch",
+            post(search_api::msearch_index).get(search_api::msearch_index),
+        )
+        .route("/_mapping", get(search_api::get_all_mappings))
         // Scroll API (#72): continue with POST/GET, free with DELETE.
         .route(
             "/_search/scroll",
@@ -152,6 +171,7 @@ pub fn router(state: AppState) -> Router {
                 .post(crate::admin_api::set_safe_mode)
                 .delete(crate::admin_api::set_safe_mode),
         )
+        .route("/_rsearch/cluster/voters", axum::routing::put(crate::admin_api::put_voters))
         .route(
             "/_rsearch/cluster/voters/{id}",
             post(crate::admin_api::promote_voter).delete(crate::admin_api::demote_voter),
@@ -228,7 +248,58 @@ pub fn router(state: AppState) -> Router {
     } else {
         router
     };
-    router.with_state(state)
+    router
+        .fallback(no_handler)
+        .with_state(state)
+}
+
+/// OpenSearch's answer for a path no route serves.
+async fn no_handler(method: axum::http::Method, uri: axum::http::Uri) -> axum::response::Response {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!("no handler found for uri [{uri}] and method [{method}]")
+        })),
+    )
+        .into_response()
+}
+
+/// axum answers a known path with the wrong method as a bare 405; give it
+/// OpenSearch's body (the allowed methods come from axum's Allow header).
+/// axum adds that header outside any route layer, so this wraps the whole
+/// app (see `main`), not the router.
+pub async fn method_not_allowed_body(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    response: axum::response::Response,
+) -> axum::response::Response {
+    if response.status() != axum::http::StatusCode::METHOD_NOT_ALLOWED || method == axum::http::Method::HEAD {
+        return response;
+    }
+    let allowed = response
+        .headers()
+        .get(axum::http::header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = (
+        axum::http::StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({
+            "error": format!(
+                "Incorrect HTTP method for uri [{uri}] and method [{method}], allowed: [{allowed}]"
+            ),
+            "status": 405,
+        })),
+    )
+        .into_response();
+    if let Some(allow) = response.headers().get(axum::http::header::ALLOW) {
+        out.headers_mut().insert(axum::http::header::ALLOW, allow.clone());
+    }
+    out
 }
 
 fn cors_headers(
@@ -351,4 +422,54 @@ async fn cat_nodes(State(state): State<AppState>) -> Json<Value> {
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    /// The production shape: the routed app behind an outer router, with
+    /// the 405 rewrite on the outside (where axum's Allow header is set).
+    fn app() -> Router {
+        let inner = Router::new()
+            .route("/idx", get(|| async { "ok" }).put(|| async { "ok" }))
+            .fallback(no_handler);
+        Router::new()
+            .fallback_service(inner)
+            .layer(axum::middleware::map_response(method_not_allowed_body))
+    }
+
+    async fn call(method: &str, uri: &str) -> (StatusCode, Value) {
+        let response = app()
+            .oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn unknown_path_is_opensearch_no_handler() {
+        let (status, body) = call("GET", "/a/b").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"error": "no handler found for uri [/a/b] and method [GET]"}));
+    }
+
+    #[tokio::test]
+    async fn wrong_method_lists_allowed_methods() {
+        let (status, body) = call("PATCH", "/idx").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(body["status"], 405);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.starts_with("Incorrect HTTP method for uri [/idx] and method [PATCH], allowed: ["), "{error}");
+        for m in ["GET", "PUT", "HEAD"] {
+            assert!(error.contains(m), "{error}");
+        }
+        assert!(!error.contains("[]"), "{error}");
+    }
 }

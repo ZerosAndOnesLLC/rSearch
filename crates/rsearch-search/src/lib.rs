@@ -4,6 +4,7 @@
 
 mod error;
 mod executor;
+mod filter_agg;
 pub mod logql;
 mod query_dsl;
 mod sort;

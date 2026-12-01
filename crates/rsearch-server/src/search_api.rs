@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -9,11 +11,33 @@ use rsearch_search::{SearchError, SearchRequest};
 
 use crate::state::AppState;
 
-/// POST/GET /{index}/_search (`?scroll=<keep-alive>` opens a scroll).
+/// POST/GET /{index}/_search (`?scroll=<keep-alive>` opens a scroll). The
+/// index is an expression: a name, comma list, globs, or `_all`.
 pub async fn search(
     State(state): State<AppState>,
     Path(index): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
+    body: String,
+) -> Response {
+    run_search(state, &index, params, identity, body).await
+}
+
+/// POST/GET /_search: every index.
+pub async fn search_all(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
+    body: String,
+) -> Response {
+    run_search(state, "_all", params, identity, body).await
+}
+
+async fn run_search(
+    state: AppState,
+    index: &str,
+    params: std::collections::HashMap<String, String>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
     let Some(service) = state.search.clone() else {
@@ -64,10 +88,17 @@ pub async fn search(
             body_json = json!({});
         }
     }
-    let request = match SearchRequest::parse(&index, &body_json) {
+    let ignore_unavailable = flag(&params, "ignore_unavailable");
+    let streams = match resolve_indices(&state, index, identity.as_ref()).await {
+        Ok(streams) => streams,
+        Err(response) => return response,
+    };
+    let mut request = match SearchRequest::parse(index, &body_json) {
         Ok(request) => request,
         Err(e) => return map_search_error(e),
     };
+    request.streams = streams.clone();
+    request.ignore_unavailable = ignore_unavailable;
     let mut response = match service.search(request).await {
         Ok(response) => response,
         Err(e) => return map_search_error(e),
@@ -85,7 +116,9 @@ pub async fn search(
         let id = uuid::Uuid::new_v4().simple().to_string();
         if let Err(e) = state
             .metastore
-            .create_scroll(&id, &index, &stored, cursor.as_ref(), &total, keep_alive)
+            // The resolved streams, comma-joined (index names cannot hold
+            // a comma): later pages search exactly what this one did.
+            .create_scroll(&id, &streams.join(","), &stored, cursor.as_ref(), &total, keep_alive)
             .await
         {
             return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
@@ -275,16 +308,22 @@ async fn scroll_page(
             return es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e.to_string());
         }
     };
+    let streams: Vec<String> = context
+        .stream
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
     if let Some(axum::Extension(identity)) = &identity
         && !identity.is_admin
-        && !identity.allows_stream(&context.stream)
+        && let Some(outside) = streams.iter().find(|s| !identity.allows_stream(s))
     {
         return es_error(
             StatusCode::FORBIDDEN,
             "security_exception",
             &format!(
-                "identity '{}' is not permitted to read index [{}]",
-                identity.name, context.stream
+                "identity '{}' is not permitted to read index [{outside}]",
+                identity.name
             ),
         );
     }
@@ -297,10 +336,13 @@ async fn scroll_page(
             // Totals come from the first page; skipping the recount also
             // lets splits wholly behind the cursor be skipped.
             page_body["track_total_hits"] = json!(false);
-            let request = match SearchRequest::parse(&context.stream, &page_body) {
+            let mut request = match SearchRequest::parse(&context.stream, &page_body) {
                 Ok(request) => request,
                 Err(e) => return map_search_error(e),
             };
+            // A stream deleted mid-scroll drops out rather than failing.
+            request.streams = streams;
+            request.ignore_unavailable = true;
             match service.search(request).await {
                 Ok(response) => response,
                 Err(e) => return map_search_error(e),
@@ -441,7 +483,29 @@ async fn clear_scrolls(
 }
 
 /// POST /_msearch — NDJSON header/body pairs (Grafana's transport).
+/// POST|GET /_msearch.
 pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
+    run_msearch(state, None, body).await
+}
+
+/// POST|GET /{index}/_msearch: header lines without an `index` search the
+/// path index.
+pub async fn msearch_index(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    body: String,
+) -> Response {
+    run_msearch(state, Some(index), body).await
+}
+
+async fn run_msearch(state: AppState, default_index: Option<String>, body: String) -> Response {
+    if body.trim().is_empty() {
+        return es_error(
+            StatusCode::BAD_REQUEST,
+            "parse_exception",
+            "request body or source parameter is required",
+        );
+    }
     if state.search.is_none() {
         return es_error(
             StatusCode::BAD_REQUEST,
@@ -497,6 +561,7 @@ pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
     let futures = pairs.into_iter().map(|(header, search_body)| {
         let state = &state;
         let service = &service;
+        let default_index = &default_index;
         async move {
             let index_pattern = header
                 .get("index")
@@ -509,12 +574,22 @@ pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 })
-                .unwrap_or_default();
-            let result = match resolve_stream(state, &index_pattern).await {
-                Ok(stream) => match SearchRequest::parse(&stream, &search_body) {
-                    Ok(request) => service.search(request).await.map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                },
+                .or_else(|| default_index.clone())
+                // A header without an index searches every index.
+                .unwrap_or_else(|| "_all".to_string());
+            let ignore_unavailable = header
+                .get("ignore_unavailable")
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+            let streams = match resolve_index_names(state, &index_pattern).await {
+                Ok(streams) => streams,
+                Err(e) => return error_item(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e),
+            };
+            let result = match SearchRequest::parse(&index_pattern, &search_body) {
+                Ok(mut request) => {
+                    request.streams = streams;
+                    request.ignore_unavailable = ignore_unavailable;
+                    service.search(request).await
+                }
                 Err(e) => Err(e),
             };
             match result {
@@ -522,10 +597,10 @@ pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
                     response["status"] = json!(200);
                     response
                 }
-                Err(reason) => json!({
-                    "error": {"type": "search_exception", "reason": reason},
-                    "status": 400,
-                }),
+                Err(e) => {
+                    let (status, error_type, reason) = search_error_parts(&e);
+                    error_item(status, error_type, &reason)
+                }
             }
         }
     });
@@ -545,47 +620,139 @@ pub async fn msearch(State(state): State<AppState>, body: String) -> Response {
     Json(json!({"took": 0, "responses": responses})).into_response()
 }
 
-/// Resolve an index expression (possibly `logs-*` style) to one stream.
-async fn resolve_stream(state: &AppState, pattern: &str) -> Result<String, String> {
-    let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return Err("no index specified".to_string());
-    }
-    if !pattern.contains('*') {
-        return Ok(pattern.to_string());
-    }
-    let streams = state
-        .cached_stream_names()
-        .await
-        .map_err(|e| e.to_string())?;
-    let matches: Vec<String> = streams
-        .iter()
-        .filter(|name| crate::auth::stream_glob_matches(pattern, name))
-        .cloned()
-        .collect();
-    match matches.len() {
-        0 => Err(format!("no stream matches '{pattern}'")),
-        1 => Ok(matches.into_iter().next().unwrap()),
-        n => Err(format!(
-            "'{pattern}' matches {n} streams; multi-stream search is not supported yet"
-        )),
-    }
+/// An `_msearch` item's error, OpenSearch-shaped.
+fn error_item(status: StatusCode, error_type: &str, reason: &str) -> Value {
+    json!({
+        "error": {
+            "type": error_type,
+            "reason": reason,
+            "root_cause": [{"type": error_type, "reason": reason}],
+        },
+        "status": status.as_u16(),
+    })
 }
 
-/// GET /{index}/_mapping — Grafana fetches this to discover fields.
-pub async fn get_mapping(State(state): State<AppState>, Path(index): Path<String>) -> Response {
-    match state.metastore.get_stream(&index).await {
-        Ok(stream) => {
-            let mappings = mappings_json(&state, &stream).await;
-            Json(json!({ index: {"mappings": mappings} })).into_response()
+/// A boolean query parameter (`?x`, `?x=true`).
+fn flag(params: &std::collections::HashMap<String, String>, name: &str) -> bool {
+    params
+        .get(name)
+        .is_some_and(|v| v.is_empty() || v.eq_ignore_ascii_case("true"))
+}
+
+/// Expand an index expression into stream names, as OpenSearch does: a
+/// comma list of names and globs, `_all`/`*`/empty for every index, and
+/// `-pattern` entries removing what earlier entries matched. Plain names
+/// are kept as given (the search reports a missing one as 404 unless
+/// `ignore_unavailable`); a glob matching nothing contributes nothing.
+pub(crate) async fn resolve_index_names(state: &AppState, expression: &str) -> Result<Vec<String>, String> {
+    let expression = expression.trim();
+    let parts: Vec<&str> = expression
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let needs_listing = parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| *p == "_all" || p.contains('*') || p.starts_with('-'));
+    let all: Arc<Vec<String>> = if needs_listing {
+        state.cached_stream_names().await.map_err(|e| e.to_string())?
+    } else {
+        Arc::new(Vec::new())
+    };
+    Ok(expand_index_expression(&parts, &all))
+}
+
+/// The pure half of [`resolve_index_names`]: `parts` against the known
+/// stream names `all`.
+fn expand_index_expression(parts: &[&str], all: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, name: &str| {
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
         }
-        Err(MetastoreError::StreamNotFound(_)) => index_not_found(&index),
-        Err(e) => es_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            &e.to_string(),
-        ),
+    };
+    if parts.is_empty() {
+        for name in all {
+            push(&mut out, name);
+        }
     }
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(excluded) = part.strip_prefix('-')
+            && i > 0
+        {
+            out.retain(|name| !crate::auth::stream_glob_matches(excluded, name));
+        } else if *part == "_all" || part.contains('*') {
+            let pattern = if *part == "_all" { "*" } else { part };
+            for name in all.iter().filter(|n| crate::auth::stream_glob_matches(pattern, n)) {
+                push(&mut out, name);
+            }
+        } else {
+            push(&mut out, part);
+        }
+    }
+    out
+}
+
+/// [`resolve_index_names`], plus the caller's scope: a scoped identity
+/// may only search streams it is allowed (the middleware checked the raw
+/// expression, not what it expands to).
+async fn resolve_indices(
+    state: &AppState,
+    expression: &str,
+    identity: Option<&axum::Extension<crate::auth::Identity>>,
+) -> Result<Vec<String>, Response> {
+    let streams = resolve_index_names(state, expression)
+        .await
+        .map_err(|e| es_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &e))?;
+    if let Some(axum::Extension(identity)) = identity
+        && !identity.is_admin
+        && let Some(outside) = streams.iter().find(|s| !identity.allows_stream(s))
+    {
+        return Err(es_error(
+            StatusCode::FORBIDDEN,
+            "security_exception",
+            &format!(
+                "identity '{}' is not permitted to read index [{outside}]",
+                identity.name
+            ),
+        ));
+    }
+    Ok(streams)
+}
+
+/// GET /{index}/_mapping — Grafana fetches this to discover fields. The
+/// index may be a name, comma list, glob or `_all`, as on OpenSearch.
+pub async fn get_mapping(State(state): State<AppState>, Path(index): Path<String>) -> Response {
+    mappings_for(&state, &index).await
+}
+
+/// GET /_mapping — every index's mapping.
+pub async fn get_all_mappings(State(state): State<AppState>) -> Response {
+    mappings_for(&state, "_all").await
+}
+
+async fn mappings_for(state: &AppState, expression: &str) -> Response {
+    let streams = match state.metastore.list_streams().await {
+        Ok(streams) => streams,
+        Err(e) => {
+            return es_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                &e.to_string(),
+            );
+        }
+    };
+    let targets = match crate::refresh_api::resolve_targets(&streams, expression) {
+        Ok(targets) => targets,
+        Err(missing) => return index_not_found(&missing),
+    };
+    let mut out = serde_json::Map::new();
+    for stream in targets {
+        let mappings = mappings_json(state, stream).await;
+        out.insert(stream.name.clone(), json!({ "mappings": mappings }));
+    }
+    Json(Value::Object(out)).into_response()
 }
 
 /// GET/POST /{index}/_count — the ES `count` helper. The body may carry a
@@ -595,6 +762,27 @@ pub async fn count(
     State(state): State<AppState>,
     Path(index): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
+    body: String,
+) -> Response {
+    run_count(state, &index, params, identity, body).await
+}
+
+/// GET/POST /_count: every index.
+pub async fn count_all(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
+    body: String,
+) -> Response {
+    run_count(state, "_all", params, identity, body).await
+}
+
+async fn run_count(
+    state: AppState,
+    index: &str,
+    params: std::collections::HashMap<String, String>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
     let Some(service) = state.search.clone() else {
@@ -638,10 +826,16 @@ pub async fn count(
     } else if let Some(q) = params.get("q") {
         search_body["query"] = json!({"query_string": {"query": q}});
     }
-    let mut request = match SearchRequest::parse(&index, &search_body) {
+    let streams = match resolve_indices(&state, index, identity.as_ref()).await {
+        Ok(streams) => streams,
+        Err(response) => return response,
+    };
+    let mut request = match SearchRequest::parse(index, &search_body) {
         Ok(request) => request,
         Err(e) => return map_search_error(e),
     };
+    request.streams = streams;
+    request.ignore_unavailable = flag(&params, "ignore_unavailable");
     // Exact count, never the 10k lower bound a search reports.
     request.track_total_hits = None;
     match service.search(request).await {
@@ -1132,6 +1326,25 @@ pub async fn head_index(State(state): State<AppState>, Path(index): Path<String>
     }
 }
 
+/// PUT /metrics: `/metrics` is routed for the Prometheus scrape, so the
+/// index of that name needs its own entry points.
+pub async fn put_metrics_index(state: State<AppState>, body: String) -> Response {
+    put_index(state, Path("metrics".to_string()), body).await
+}
+
+/// HEAD /metrics (see [`put_metrics_index`]).
+pub async fn head_metrics_index(state: State<AppState>) -> Response {
+    head_index(state, Path("metrics".to_string())).await
+}
+
+/// DELETE /metrics (see [`put_metrics_index`]).
+pub async fn delete_metrics_index(
+    state: State<AppState>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
+) -> Response {
+    delete_index(state, Path("metrics".to_string()), identity).await
+}
+
 pub(crate) fn index_not_found(index: &str) -> Response {
     es_error(
         StatusCode::NOT_FOUND,
@@ -1162,20 +1375,22 @@ pub async fn root(State(state): State<AppState>) -> Json<Value> {
 }
 
 fn map_search_error(err: SearchError) -> Response {
-    match &err {
+    let (status, error_type, reason) = search_error_parts(&err);
+    es_error(status, error_type, &reason)
+}
+
+/// Status, OpenSearch error type and reason for a search failure.
+fn search_error_parts(err: &SearchError) -> (StatusCode, &'static str, String) {
+    match err {
         SearchError::BadRequest(reason) => {
-            es_error(StatusCode::BAD_REQUEST, "illegal_argument_exception", reason)
+            (StatusCode::BAD_REQUEST, "illegal_argument_exception", reason.clone())
         }
-        SearchError::Metastore(MetastoreError::StreamNotFound(name)) => es_error(
+        SearchError::Metastore(MetastoreError::StreamNotFound(name)) => (
             StatusCode::NOT_FOUND,
             "index_not_found_exception",
-            &format!("no such index [{name}]"),
+            format!("no such index [{name}]"),
         ),
-        other => es_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            &other.to_string(),
-        ),
+        other => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", other.to_string()),
     }
 }
 
@@ -1246,5 +1461,41 @@ mod tests {
                 "log.level": {"type": "text"},
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod index_expression_tests {
+    use super::expand_index_expression;
+
+    fn expand(expression: &str) -> Vec<String> {
+        let all: Vec<String> = ["logs-a", "logs-b", "metrics", "rsearch-audit"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let parts: Vec<&str> = expression
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        expand_index_expression(&parts, &all)
+    }
+
+    #[test]
+    fn expands_like_opensearch() {
+        assert_eq!(expand(""), ["logs-a", "logs-b", "metrics", "rsearch-audit"]);
+        assert_eq!(expand("_all"), expand(""));
+        assert_eq!(expand("*"), expand(""));
+        assert_eq!(expand("logs-*"), ["logs-a", "logs-b"]);
+        assert_eq!(expand("metrics,logs-*"), ["metrics", "logs-a", "logs-b"]);
+        // Names are kept even when unknown (the search 404s on them).
+        assert_eq!(expand("nope,metrics"), ["nope", "metrics"]);
+        // A glob matching nothing contributes nothing.
+        assert!(expand("zzz*").is_empty());
+        // Exclusions remove what earlier entries matched; duplicates fold.
+        assert_eq!(expand("*,-logs-*"), ["metrics", "rsearch-audit"]);
+        assert_eq!(expand("logs-a,logs-*"), ["logs-a", "logs-b"]);
+        // A leading `-name` is a name, not an exclusion.
+        assert_eq!(expand("-odd"), ["-odd"]);
     }
 }

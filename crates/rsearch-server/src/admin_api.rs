@@ -163,6 +163,27 @@ pub async fn remove_member(State(state): State<AppState>, Path(id): Path<String>
     membership_change(state, id, "metastore_member_remove", |ms, id| Box::pin(async move { ms.remove_member(&id).await })).await
 }
 
+/// PUT /_rsearch/cluster/voters — body {"voters": ["c1","c2","c3"]}:
+/// replace the whole voter set in one membership change (odd count; every
+/// id must already be a member). Use it to grow from one voter after a
+/// recovery, or to swap a dead voter for a new one.
+pub async fn put_voters(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let Some(voters) = body.get("voters").and_then(Value::as_array) else {
+        return err(StatusCode::BAD_REQUEST, "'voters' must be an array of node ids");
+    };
+    let voters: Vec<String> = voters.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    match state.metastore.set_voters(&voters).await {
+        Ok(()) => {
+            state.audit("metastore_voters_set", &voters.join(","), "operator request").await;
+            Json(json!({"acknowledged": true, "metastore": state.metastore.cluster_status()})).into_response()
+        }
+        Err(rsearch_metastore::MetastoreError::Invalid(m) | rsearch_metastore::MetastoreError::Config(m)) => {
+            err(StatusCode::BAD_REQUEST, &m)
+        }
+        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}
+
 type MembershipFuture = std::pin::Pin<Box<dyn std::future::Future<Output = rsearch_metastore::MetastoreResult<()>> + Send>>;
 
 async fn membership_change(
