@@ -142,6 +142,29 @@ impl Metastore {
         Ok(())
     }
 
+    /// Promote a log-mode stream to document mode, data or not (the first
+    /// `_id` write does this, Phase 16.0). `Ok(true)` when this call
+    /// changed the mode; `Ok(false)` when it already was a document
+    /// stream (no replicated write in that case).
+    pub async fn promote_stream_to_document(&self, name: &str) -> MetastoreResult<bool> {
+        let owned = name.to_string();
+        if self.is_ready()
+            && let Some(row) = self.read(move |t| read::get_stream(t, &owned)).await?
+            && StreamMode::parse(&row.mode) == Some(StreamMode::Document)
+        {
+            return Ok(false);
+        }
+        match self
+            .propose(Command::PromoteStreamToDocument {
+                name: name.to_string(),
+            })
+            .await?
+        {
+            Reply::Bool(changed) => Ok(changed),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Set (or clear, with None) a stream's retention window in hours.
     pub async fn set_stream_retention(&self, name: &str, retention_hours: Option<i32>) -> MetastoreResult<()> {
         self.propose(Command::SetStreamRetention {

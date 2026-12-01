@@ -186,6 +186,40 @@ pub(crate) struct RoutingRuleRow {
     pub created_ms: i64,
 }
 
+/// An alias on one index; key (alias, index).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AliasRow {
+    pub filter: Option<serde_json::Value>,
+    pub index_routing: Option<String>,
+    pub search_routing: Option<String>,
+    pub is_write_index: Option<bool>,
+    pub is_hidden: Option<bool>,
+}
+
+impl From<crate::types::AliasProps> for AliasRow {
+    fn from(p: crate::types::AliasProps) -> Self {
+        Self {
+            filter: p.filter,
+            index_routing: p.index_routing,
+            search_routing: p.search_routing,
+            is_write_index: p.is_write_index,
+            is_hidden: p.is_hidden,
+        }
+    }
+}
+
+impl From<AliasRow> for crate::types::AliasProps {
+    fn from(r: AliasRow) -> Self {
+        Self {
+            filter: r.filter,
+            index_routing: r.index_routing,
+            search_routing: r.search_routing,
+            is_write_index: r.is_write_index,
+            is_hidden: r.is_hidden,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ScrollRow {
     pub stream: String,

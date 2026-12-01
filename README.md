@@ -27,7 +27,8 @@ no garbage collector.
   turns on index-replaces / delete-by-`_id` / `_doc` routes /
   `?refresh=wait_for`, with tombstones applied at query time and made
   physical by compaction; log indices stay append-only and cost nothing
-  extra (see [Document mode](#document-mode-application-indices))
+  extra until their first `_id` write promotes them (see
+  [Document mode](#document-mode-application-indices))
 
 ## FIPS compliance
 
@@ -282,10 +283,12 @@ and IMDS are never touched.
 
 | Area | Endpoints |
 |------|-----------|
-| Ingest | `POST/PUT /_bulk`, `POST/PUT /{index}/_bulk` (`index`, `create`; plus `update`, `delete` on document-mode indices; `?refresh=true\|wait_for`) |
+| Ingest | `POST/PUT /_bulk`, `POST/PUT /{index}/_bulk` (`index`, `create`, `update`, `delete` — an `_id` write promotes a log index to document mode; `?refresh=true\|wait_for` on every index) |
 | Documents | `PUT/POST/GET/HEAD/DELETE /{index}/_doc/{id}`, `POST /{index}/_doc`, `PUT/POST /{index}/_create/{id}`, `POST /{index}/_update/{id}`, `GET /{index}/_source/{id}`, `POST /{index}/_delete_by_query` (document-mode indices) |
 | Search | `POST/GET /_search` and `/{index}/_search` — the index is a name, comma list, globs, `_all`, or `-pattern` exclusions, searched as one (merged sort, totals and aggregations; a missing named index is a 404 unless `ignore_unavailable=true`, an index the sort field is unmapped in is reported as a shard failure) — (`?scroll=` opens a scroll), `POST/GET /_search/scroll[/{id}]`, `DELETE /_search/scroll[/{id}\|/_all]`, `GET/POST /_count` and `/{index}/_count` (same index expressions; `?q=` or a `query` body), `POST/GET /_msearch`, `POST/GET /{index}/_msearch` (default index for header lines without one) |
 | Index admin | `PUT /{index}` (settings + mapping), `PUT /{index}/_mapping` (add fields), `GET /_mapping` and `GET /{index}/_mapping` (declared + dynamic fields; name, list, glob, or `_all`), `DELETE /{index}` (name, list, or glob; `_all` and `*` refused), `GET/HEAD /{index}`, `GET /{index}/_settings`, `POST/GET /{index}/_refresh` and `/_refresh` (name, list, glob, or `_all`), `GET /_cat/indices` |
+| Aliases | `PUT/POST /{index}/_alias(es)/{name}` and `/{index}/_alias(es)` (name in body), `PUT/POST /_alias(es)/{name}` and `PUT /_alias` (index in body), `DELETE /{index}/_alias(es)/{name}` (list, globs, `_all`), `POST /_aliases` (`add`/`remove`/`remove_index`, applied atomically), `GET/HEAD /_alias[/{name}]`, `GET /_aliases`, `GET/HEAD /{index}/_alias[/{name}]`, `aliases` in `PUT /{index}`, `GET /_cat/aliases[/{name}]` (text, `?v`, `?h=`, `?format=json`). An alias resolves wherever an index name does: search, count, msearch and scroll search its indices (each alias `filter` narrows its own index; an index also named directly is unfiltered), writes (`_bulk` items, `_doc`, `_create`, `_update`, deletes) land in its write index (`is_write_index`, or its only index), single-document reads need a one-index alias, and `GET/HEAD /{index}`, `_settings`, `_mapping` and `_refresh` expand it. `routing` is stored and reported but has no effect (no shards). An alias cannot share an index's name, deleting an index removes its aliases, and `DELETE /{alias}` is refused. |
+| Templates | `PUT/POST/GET/HEAD/DELETE /_index_template[/{name}]` (composable: `index_patterns`, `template.settings/mappings/aliases`, `composed_of`, `priority`, `version`, `_meta`, `data_stream`; `?create=true`), `/_component_template[/{name}]`, legacy `/_template[/{name}]` (`order`), `POST /_index_template/_simulate[/{name}]` and `/_simulate_index/{index}`, `GET /_cat/templates[/{name}]`. Every index creation — `PUT /{index}` and the implicit creation by a write to a missing index (`_bulk`, `_doc`, routing targets, inputs) — starts from the matching templates: the highest-priority composable template (its components in order, then its own block), else every matching legacy template by ascending `order`; a `PUT /{index}` body is laid over that. Mappings merge field by field and are validated with rSearch's mapping rules when a template is stored; template aliases are added atomically with the index (a second write index fails the creation, as in OpenSearch); `settings.index.mode` picks the rSearch index mode. Other settings are stored, normalized and reported (`_simulate`) but not yet applied (16.4). Names and patterns follow OpenSearch's rules; same-priority composable templates with overlapping patterns, missing components and deleting a component in use are refused. |
 | Cluster | `GET /`, `GET /_cluster/health`, `GET /_cat/nodes` |
 | Streams | `PUT /_rsearch/streams/{name}/retention`, routing rules under `/_rsearch/routing_rules` |
 | Alerts | `PUT/GET/DELETE /_rsearch/alerts[/{name}]` (scheduled query → webhook) |
@@ -457,13 +460,20 @@ curl -XPUT localhost:9200/items -H 'Content-Type: application/json' -d '{
 }'
 ```
 
-(`mode` defaults to `log`; it can only change while the index is empty.)
-A write that carries an explicit `_id` into an index that **does not
-exist yet** creates it in document mode — the `_id` says which semantics
-the client wants, and a log index could never honor it. An `_id` sent to
-an index that already exists in log mode is refused with the message
-`delete` and `update` give, instead of silently indexing another copy of
-the document (issue #87). `ingest.auto_create_index` (OpenSearch's
+(`mode` defaults to `log`; `PUT /{index}` can set it while the index is
+empty.) A write that carries an explicit `_id` into an index that **does
+not exist yet** creates it in document mode — the `_id` says which
+semantics the client wants. The first `_id` write into an index that
+already exists in log mode — `index`/`create` with an `_id`, `update`,
+or `delete`, through `_bulk` or any document route — **promotes it to
+document mode**, the way an OpenSearch client expects an index to
+behave (Phase 16.0). Promotion is one-way and keeps the data: documents
+written while the index was a log index keep the ids rSearch generated
+for them (returned in hits), so they can be fetched, updated and deleted
+like any other. From then on the rules below apply to the whole index,
+including strict mapping checks on id-less writes; a shipper that must
+never be promoted should not send `_id`s. Other nodes pick the new mode
+up within their 10-second stream caches. `ingest.auto_create_index` (OpenSearch's
 `action.auto_create_index`: `"true"`, `"false"`, or a first-match-wins
 pattern list such as `"-audit-*,+*"`) turns implicit creation off, so a
 write to a missing index fails and the client's own
@@ -493,8 +503,10 @@ On a document-mode index:
   and returns once it is published, so a save-then-search flow sees its
   own write. `POST /{index}/_refresh` (the `indices.refresh` client
   helper) does the same for an index's buffered writes on every ingest
-  node, for callers that did not make the write; on log indices it is
-  acknowledged without cutting a split. Deletes are visible immediately on the node that took them
+  node, for callers that did not make the write. Both work on log
+  indices too (Phase 16.0): the cut is a small split the merger folds in
+  later, so a shipper that sets `?refresh` on every request costs one
+  split per request. Deletes are visible immediately on the node that took them
   and within ~1s elsewhere. `update`/`create`/GET read published splits
   only, so a read-modify-write chain should set `refresh=wait_for` on
   each step.
@@ -535,9 +547,8 @@ On a document-mode index:
   whose clock lags still orders after the version it replaces. Keep node
   clocks NTP-synced anyway; skew only shows up as slightly non-monotonic
   `_version` values.
-- Log indices are untouched: they reject `delete`/`update` per item with
-  a reason that points at the setting, ignore `?refresh`, and carry no
-  query-time filtering.
+- Log indices that never see an `_id` are untouched: no tombstones, no
+  query-time filtering, no per-write lookups.
 
 Hits from document-mode (and new log) indices return the real `_id` and
 `_version` (the write sequence); splits written before this feature keep
@@ -557,8 +568,12 @@ the indices it derives from its tenant names without `*` or an up-front
 list; `*` alone still means every stream (required for `/_bulk` without
 an index in the URL, `/_msearch`, and the Loki API).
 `PUT /{index}`, the document writes and `_delete_by_query` classify as
-stream-scoped `ingest`; document reads, `GET /{index}` and `_settings`
-as stream-scoped `search`. Everything under `/_rsearch/` stays admin.
+stream-scoped `ingest`; document reads, `GET /{index}`, `_settings` and
+`GET /{index}/_alias` as stream-scoped `search` (`GET /_alias` and the
+template reads need `*`). Creating or removing aliases and templates
+(and `_simulate`) is admin, as is everything under `/_rsearch/`. A scoped identity needs the alias name in its scope, and
+search, count and single-document requests through an alias are also
+checked against the indices it resolves to.
 
 ### Loki-compatible API (Grafana Logs Drilldown)
 

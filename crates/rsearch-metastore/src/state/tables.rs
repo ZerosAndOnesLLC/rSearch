@@ -98,6 +98,18 @@ pub(crate) const SCROLLS: Table = TableDefinition::new("scrolls");
 /// (expires i64, id str)
 pub(crate) const SCROLLS_BY_EXPIRY: Table = TableDefinition::new("scrolls_by_expiry");
 
+/// (alias str, index str) -> AliasRow
+pub(crate) const ALIASES: Table = TableDefinition::new("aliases");
+/// (index str, alias str) — cascade on index delete
+pub(crate) const ALIASES_BY_INDEX: Table = TableDefinition::new("aliases_by_index");
+
+/// template name -> IndexTemplate (composable `_index_template`)
+pub(crate) const INDEX_TEMPLATES: Table = TableDefinition::new("index_templates");
+/// template name -> ComponentTemplate
+pub(crate) const COMPONENT_TEMPLATES: Table = TableDefinition::new("component_templates");
+/// template name -> LegacyTemplate (`_template`)
+pub(crate) const LEGACY_TEMPLATES: Table = TableDefinition::new("legacy_templates");
+
 /// req_id -> stored reply of an applied request (retry dedup).
 pub(crate) const REQUESTS: Table = TableDefinition::new("requests");
 /// (created i64, req_id str) — expiry order.
@@ -145,4 +157,10 @@ pub(crate) const ALL: &[Table] = &[
     SCROLLS_BY_EXPIRY,
     REQUESTS,
     REQUESTS_BY_TIME,
+    // Appended: snapshot records carry the table's position in this list.
+    ALIASES,
+    ALIASES_BY_INDEX,
+    INDEX_TEMPLATES,
+    COMPONENT_TEMPLATES,
+    LEGACY_TEMPLATES,
 ];

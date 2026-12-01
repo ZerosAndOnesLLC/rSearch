@@ -21,8 +21,8 @@ use crate::state::AppState;
 
 /// `?refresh=` on `_bulk` and the document routes: `true` / `wait_for`
 /// (treated alike — both wait until the written documents are searchable)
-/// or `false` / absent. Only document-mode streams honor it; log streams
-/// ignore it so a shipper that sets it can't force a split per request.
+/// or `false` / absent. Honored on every stream, log mode included
+/// (Phase 16.0, D1a): the cut is a small split the merger folds in later.
 pub fn parse_refresh(value: Option<&str>) -> bool {
     matches!(value, Some("true") | Some("wait_for") | Some(""))
 }
@@ -175,13 +175,17 @@ pub async fn execute_bulk(
     handle_bulk_local(state, default_index, body, refresh).await
 }
 
-/// Reason given when `delete`/`update` hit a log-mode stream.
-fn log_mode_reason(action: &str, stream: &str) -> String {
-    format!(
-        "{action} is not supported on log-mode index [{stream}]; create the index with \
-         {{\"settings\":{{\"index\":{{\"mode\":\"document\"}}}}}} to enable \
-         document-level writes"
-    )
+/// An implicit index creation the metastore refused for a reason the
+/// client must see per item (OpenSearch's status, type and reason), as
+/// opposed to the metastore being unavailable.
+fn creation_refusal(e: &rsearch_metastore::MetastoreError) -> Option<(u16, &'static str, String)> {
+    use rsearch_metastore::MetastoreError as M;
+    match e {
+        M::MultipleWriteIndices { .. } => Some((500, "illegal_state_exception", e.to_string())),
+        M::InvalidAliasName(_) => Some((400, "invalid_alias_name_exception", e.to_string())),
+        M::IndexNameIsAlias(_) => Some((400, "invalid_index_name_exception", e.to_string())),
+        _ => None,
+    }
 }
 
 /// Per-item error for a failed lookup (closure over action/index/id).
@@ -392,19 +396,60 @@ async fn handle_bulk_local(
         })
         .collect();
 
+    // An item addressed to an alias goes to the alias's write index.
+    let aliases = state.cached_aliases().await.map_err(|e| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("metastore unavailable: {e}"),
+        )
+    })?;
+    let items: Vec<(usize, rsearch_ingest::BulkItem)> = if aliases.is_empty() {
+        items
+    } else {
+        let mut kept = Vec::with_capacity(items.len());
+        for (position, mut item) in items {
+            match aliases.write_index(&item.stream) {
+                None => kept.push((position, item)),
+                Some(Ok(index)) => {
+                    item.stream = index;
+                    kept.push((position, item));
+                }
+                Some(Err(reason)) => results.push(ItemResult {
+                    position,
+                    body: item_err(
+                        item.action.as_str(),
+                        &item.stream,
+                        Some(&item.doc_id),
+                        400,
+                        "illegal_argument_exception",
+                        &reason,
+                    ),
+                }),
+            }
+        }
+        kept
+    };
+
     // Resolve every named stream's id + mode up front: the mode decides
     // what each action means. Writes create missing streams (as _bulk
     // always has); delete/update against a stream that doesn't exist is a
     // 404 like ES, not an implicit creation.
     let mut infos: HashMap<String, StreamInfo> = HashMap::new();
+    // Streams whose implicit creation was refused (an index template's
+    // alias breaks the alias rules): (status, error type, reason).
+    let mut refused: HashMap<String, (u16, &'static str, String)> = HashMap::new();
     async fn resolve_info(
         pipeline: &rsearch_ingest::IngestPipeline,
         infos: &mut HashMap<String, StreamInfo>,
+        refused: &mut HashMap<String, (u16, &'static str, String)>,
         stream: &str,
         create: Option<StreamMode>,
     ) -> Result<Option<StreamInfo>, Response> {
         if let Some(info) = infos.get(stream) {
             return Ok(Some(*info));
+        }
+        if refused.contains_key(stream) {
+            return Ok(None);
         }
         let resolved = match create {
             Some(mode) => pipeline.stream_info_creating(stream, mode).await.map(Some),
@@ -416,6 +461,12 @@ async fn handle_bulk_local(
                 Ok(Some(info))
             }
             Ok(None) => Ok(None),
+            Err(rsearch_ingest::IngestError::Metastore(e)) if creation_refusal(&e).is_some() => {
+                if let Some(refusal) = creation_refusal(&e) {
+                    refused.insert(stream.to_string(), refusal);
+                }
+                Ok(None)
+            }
             Err(e) => Err(error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("metastore unavailable: {e}"),
@@ -455,8 +506,22 @@ async fn handle_bulk_local(
             rsearch_common::config::auto_create_allows(&state.auto_create_index, &item.stream);
         let create = (matches!(item.action, BulkAction::Index | BulkAction::Create) && auto_create)
             .then(|| create_mode.get(&item.stream).copied().unwrap_or(StreamMode::Log));
-        match resolve_info(&pipeline, &mut infos, &item.stream, create).await? {
+        match resolve_info(&pipeline, &mut infos, &mut refused, &item.stream, create).await? {
             Some(_) => kept.push((position, item)),
+            None if refused.contains_key(&item.stream) => {
+                let (status, error_type, reason) = &refused[&item.stream];
+                results.push(ItemResult {
+                    position,
+                    body: item_err(
+                        item.action.as_str(),
+                        &item.stream,
+                        Some(&item.doc_id),
+                        *status,
+                        error_type,
+                        reason,
+                    ),
+                })
+            }
             None => {
                 let reason = if auto_create {
                     format!("no such index [{}]", item.stream)
@@ -481,6 +546,43 @@ async fn handle_bulk_local(
         }
     }
     let items = kept;
+
+    // The first `_id` write into a log-mode index promotes it to document
+    // mode (Phase 16.0, decision D2b): `index`/`create` with an explicit
+    // id, `update`, `delete`. Its log splits already carry generated ids
+    // and sequences, so they simply read as documents never replaced.
+    // Done before any sequence is stamped, so this batch's writes order
+    // after everything the stream has published.
+    let mut to_promote: Vec<String> = items
+        .iter()
+        .filter(|(_, item)| match item.action {
+            BulkAction::Index | BulkAction::Create => item.explicit_id,
+            BulkAction::Update | BulkAction::Delete => true,
+        })
+        .filter(|(_, item)| {
+            infos
+                .get(&item.stream)
+                .is_some_and(|i| i.mode == StreamMode::Log)
+        })
+        .map(|(_, item)| item.stream.clone())
+        .collect();
+    to_promote.sort();
+    to_promote.dedup();
+    for stream in to_promote {
+        let info = match pipeline.promote_stream(&stream).await {
+            Ok(info) => info,
+            Err(e) => {
+                return Err(error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("metastore unavailable (promoting [{stream}] to document mode): {e}"),
+                ));
+            }
+        };
+        for service in [&state.search, &state.doc_lookup].into_iter().flatten() {
+            service.invalidate_stream(&stream);
+        }
+        infos.insert(stream, info);
+    }
 
     // Hybrid-clock causality: every write to an explicit id on a
     // document-mode stream must stamp a sequence above the bound any
@@ -567,24 +669,6 @@ async fn handle_bulk_local(
                 // document index (the tombstone covers both cases).
                 outcome = ("updated", 200);
             }
-            // An `_id` means nothing on a log-mode index: every write is
-            // a new document, so accepting one silently doubles the
-            // corpus on a re-index. `delete` and `update` have always
-            // said so; `index` and `create` now say the same (issue #87).
-            BulkAction::Index | BulkAction::Create if item.explicit_id && !document_mode => {
-                results.push(ItemResult {
-                    position,
-                    body: item_err(
-                        action,
-                        &item.stream,
-                        Some(&item.doc_id),
-                        400,
-                        "illegal_argument_exception",
-                        &log_mode_reason(action, &item.stream),
-                    ),
-                });
-                continue;
-            }
             BulkAction::Index => {}
             BulkAction::Create if document_mode && item.explicit_id => {
                 match current_of(&item.stream, &item.doc_id) {
@@ -617,20 +701,6 @@ async fn handle_bulk_local(
             }
             BulkAction::Create => {}
             BulkAction::Update => {
-                if !document_mode {
-                    results.push(ItemResult {
-                        position,
-                        body: item_err(
-                            action,
-                            &item.stream,
-                            Some(&item.doc_id),
-                            400,
-                            "illegal_argument_exception",
-                            &log_mode_reason(action, &item.stream),
-                        ),
-                    });
-                    continue;
-                }
                 let current = match current_of(&item.stream, &item.doc_id) {
                     Ok(current) => current,
                     Err(body) => {
@@ -731,7 +801,13 @@ async fn handle_bulk_local(
     // request; resolve those too.
     for plan in &planned {
         for stream in &plan.routes {
-            resolve_info(&pipeline, &mut infos, stream, Some(StreamMode::Log)).await?;
+            resolve_info(&pipeline, &mut infos, &mut refused, stream, Some(StreamMode::Log)).await?;
+            if let Some((status, _, reason)) = refused.get(stream) {
+                return Err(error_response(
+                    StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    &format!("routing target [{stream}] cannot be created: {reason}"),
+                ));
+            }
         }
     }
 
@@ -767,15 +843,16 @@ async fn handle_bulk_local(
                         ),
                     });
                 }
+                // Every delete target was promoted above.
                 _ => results.push(ItemResult {
                     position: plan.position,
                     body: item_err(
                         action,
                         &plan.item.stream,
                         Some(&plan.item.doc_id),
-                        400,
-                        "illegal_argument_exception",
-                        &log_mode_reason(action, &plan.item.stream),
+                        500,
+                        "internal_error",
+                        "delete target is not a document-mode index",
                     ),
                 }),
             },
@@ -851,7 +928,7 @@ async fn handle_bulk_local(
     // Enqueue each routed copy; an item succeeds if at least one route
     // was accepted. Saturated routes get confirmed so the WAL drains.
     let mut position_iter = positions.into_iter();
-    // Document-mode streams that received a write, for ?refresh.
+    // Streams that received a write, for ?refresh.
     let mut to_refresh: Vec<String> = Vec::new();
     // Replacement tombstones for accepted copies, written below.
     let mut replacement_tombstones: Vec<NewTombstone> = Vec::new();
@@ -877,18 +954,18 @@ async fn handle_bulk_local(
                 Ok(()) => {
                     accepted += 1;
                     if let Some(info) = infos.get(stream)
-                        && info.mode == StreamMode::Document
+                        && replaces(plan, stream)
                     {
-                        if replaces(plan, stream) {
-                            replacement_tombstones.push(NewTombstone {
-                                stream_id: info.id,
-                                doc_id: doc_id.clone(),
-                                before_seq: plan.seq,
-                            });
-                        }
-                        if refresh && !to_refresh.contains(stream) {
-                            to_refresh.push(stream.clone());
-                        }
+                        replacement_tombstones.push(NewTombstone {
+                            stream_id: info.id,
+                            doc_id: doc_id.clone(),
+                            before_seq: plan.seq,
+                        });
+                    }
+                    // Every written stream, log mode included (D1a): a
+                    // client that writes then searches must see its write.
+                    if refresh && !to_refresh.contains(stream) {
+                        to_refresh.push(stream.clone());
                     }
                 }
                 Err(IngestError::Saturated) => {

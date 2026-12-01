@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::rows::{AlertRow, ApiKeyRow, RoutingRuleRow, StreamRow, UserRow};
-use crate::types::StreamMode;
+use super::apply_template::TemplateKind;
+use crate::templates::{ComponentTemplate, IndexTemplate, LegacyTemplate};
+use crate::types::{AliasAction, AliasProps, StreamMode};
 
 /// A Raft log payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +105,10 @@ pub(crate) enum Command {
         mapping: serde_json::Value,
     },
     SetStreamMode { name: String, mode: StreamMode },
+    /// Switch a log-mode stream to document mode whatever it holds (the
+    /// first `_id` write, Phase 16.0). Idempotent: `Bool(true)` when it
+    /// changed the mode, `Bool(false)` when the stream already was one.
+    PromoteStreamToDocument { name: String },
     SetStreamRetention { name: String, retention_hours: Option<i32> },
     RetireStream { name: String },
     PurgeDeletedStreams { limit: u64 },
@@ -183,6 +189,28 @@ pub(crate) enum Command {
     },
     DeleteRoutingRule { name: String },
 
+    /// Create a stream with everything `PUT /{index}` resolved (templates
+    /// already composed in): replies `StreamCreated(row, false)` for an
+    /// existing stream, unchanged.
+    CreateIndex {
+        name: String,
+        mode: StreamMode,
+        mapping: Option<serde_json::Value>,
+        aliases: std::collections::BTreeMap<String, AliasProps>,
+    },
+
+    // ---- templates ----
+    PutIndexTemplate { name: String, template: IndexTemplate, create: bool },
+    PutComponentTemplate { name: String, template: ComponentTemplate, create: bool },
+    PutLegacyTemplate { name: String, template: LegacyTemplate, create: bool },
+    /// Delete every template of `kind` matching `pattern`; replies the names.
+    DeleteTemplates { kind: TemplateKind, pattern: String },
+
+    // ---- aliases ----
+    /// One `POST /_aliases` request: every action applies, or none.
+    /// Replies the names of indices a `remove_index` deleted.
+    AliasActions { actions: Vec<AliasAction> },
+
     // ---- scrolls ----
     CreateScroll {
         id: String,
@@ -211,6 +239,7 @@ impl Command {
             Command::EnsureStream { .. } => "ensure_stream",
             Command::UpdateStreamMapping { .. } => "update_stream_mapping",
             Command::SetStreamMode { .. } => "set_stream_mode",
+            Command::PromoteStreamToDocument { .. } => "promote_stream_to_document",
             Command::SetStreamRetention { .. } => "set_stream_retention",
             Command::RetireStream { .. } => "retire_stream",
             Command::PurgeDeletedStreams { .. } => "purge_deleted_streams",
@@ -239,6 +268,12 @@ impl Command {
             Command::RecordAlertRun { .. } => "record_alert_run",
             Command::CreateRoutingRule { .. } => "create_routing_rule",
             Command::DeleteRoutingRule { .. } => "delete_routing_rule",
+            Command::AliasActions { .. } => "alias_actions",
+            Command::CreateIndex { .. } => "create_index",
+            Command::PutIndexTemplate { .. } => "put_index_template",
+            Command::PutComponentTemplate { .. } => "put_component_template",
+            Command::PutLegacyTemplate { .. } => "put_legacy_template",
+            Command::DeleteTemplates { .. } => "delete_templates",
             Command::CreateScroll { .. } => "create_scroll",
             Command::AdvanceScroll { .. } => "advance_scroll",
             Command::DeleteScrolls { .. } => "delete_scrolls",
@@ -266,6 +301,36 @@ pub(crate) enum ApplyError {
     /// Invalid input.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// A named index (or an index glob) matched nothing.
+    #[error("no such index [{0}]")]
+    IndexNotFound(String),
+    /// An alias to remove does not exist.
+    #[error("aliases [{0}] missing")]
+    AliasesMissing(String),
+    /// An alias name OpenSearch rejects; the payload is the full reason.
+    #[error("{0}")]
+    InvalidAliasName(String),
+    /// An index cannot take a name an alias already has.
+    #[error("Invalid index name [{0}], already exists as alias")]
+    IndexNameIsAlias(String),
+    /// An alias would have more than one write index.
+    #[error("alias [{alias}] has more than one write index [{}]", indices.join(","))]
+    MultipleWriteIndices {
+        /// The alias.
+        alias: String,
+        /// Its would-be write indices.
+        indices: Vec<String>,
+    },
+    /// A request OpenSearch rejects, with its status and error type.
+    #[error("{reason}")]
+    Rejected {
+        /// HTTP status.
+        status: u16,
+        /// OpenSearch error type.
+        error_type: String,
+        /// Reason text.
+        reason: String,
+    },
     /// Proposed under a leadership term that is no longer current.
     #[error("fenced: proposed in term {proposed}, appended in term {appended}")]
     Fenced {
@@ -291,6 +356,9 @@ pub(crate) enum Reply {
     Alert(AlertRow),
     Rule(RoutingRuleRow),
     Inserted(Vec<Option<bool>>),
+    Names(Vec<String>),
+    /// A stream, and whether this command created it.
+    StreamCreated(StreamRow, bool),
     Err(ApplyError),
 }
 

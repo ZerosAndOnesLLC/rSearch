@@ -47,20 +47,33 @@ pub(crate) fn ensure_stream<T: TxnMut>(
         put_stream(txn, &row)?;
         return Ok(Reply::Stream(row));
     }
+    // A new stream: matching index templates decide its mapping, aliases
+    // and (via `index.mode`) its mode.
+    super::apply_template::create_from_templates(txn, now, name, mode)
+}
+
+/// Insert a new live stream row. The caller checked the name is free.
+pub(crate) fn create_stream_row<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    name: &str,
+    mode: StreamMode,
+    mapping: Option<serde_json::Value>,
+) -> StoreResult<StreamRow> {
     let id = next_id(txn, "stream")?;
     let row = StreamRow {
         id,
         name: name.to_string(),
-        mapping: serde_json::json!({}),
+        mapping: mapping.unwrap_or_else(|| serde_json::json!({})),
         retention_hours: None,
-        mode: mode.unwrap_or(StreamMode::Log).as_str().to_string(),
+        mode: mode.as_str().to_string(),
         created_ms: now,
         updated_ms: now,
         deleted_ms: None,
     };
     put_stream(txn, &row)?;
     txn.put_raw(STREAMS_BY_NAME, &k_str(name), &id.to_be_bytes())?;
-    Ok(Reply::Stream(row))
+    Ok(row)
 }
 
 pub(crate) fn update_stream_mapping<T: TxnMut>(
@@ -103,6 +116,26 @@ pub(crate) fn set_stream_mode<T: TxnMut>(
     row.updated_ms = now;
     put_stream(txn, &row)?;
     Ok(Reply::Unit)
+}
+
+/// Log → document whatever the stream holds: its log splits already
+/// carry generated `_id`s and `_seq` stamps, so they read as documents
+/// that were never replaced. One-way; a document stream is left as is.
+pub(crate) fn promote_stream_to_document<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    name: &str,
+) -> StoreResult<Reply> {
+    let Some(mut row) = live_stream(txn, name)? else {
+        return fail(ApplyError::StreamNotFound(name.to_string()));
+    };
+    if StreamMode::parse(&row.mode) == Some(StreamMode::Document) {
+        return Ok(Reply::Bool(false));
+    }
+    row.mode = StreamMode::Document.as_str().to_string();
+    row.updated_ms = now;
+    put_stream(txn, &row)?;
+    Ok(Reply::Bool(true))
 }
 
 pub(crate) fn set_stream_retention<T: TxnMut>(
@@ -168,6 +201,7 @@ pub(crate) fn retire_stream<T: TxnMut>(txn: &T, now: i64, name: &str) -> StoreRe
     // finished by PurgeDeletedStreams.
     mark_stream_splits(txn, now, row.id, RETIRE_BATCH)?;
     delete_stream_tombstones(txn, row.id, RETIRE_BATCH)?;
+    super::apply_alias::drop_index_aliases(txn, name)?;
     txn.del(STREAMS_BY_NAME, &k_str(name))?;
     row.name = format!(".deleted-{}-{}", row.id, row.name);
     row.deleted_ms = Some(now);

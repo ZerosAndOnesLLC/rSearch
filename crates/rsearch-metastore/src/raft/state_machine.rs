@@ -12,7 +12,7 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 
 use super::types::{LogId, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::state::apply::apply_request;
-use crate::state::command::Reply;
+use crate::state::command::{Command, Reply};
 use crate::state::store::StateStore;
 use crate::state::tables::META;
 use crate::state::txn::{StoreError, Txn, TxnMut};
@@ -180,6 +180,28 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             return Ok(());
         }
         let store = self.store.clone();
+        let touches = |pred: fn(&Command) -> bool| {
+            batch.iter().any(|(entry, _)| matches!(&entry.payload, EntryPayload::Normal(req) if pred(&req.cmd)))
+        };
+        // Stream creation can add aliases (templates, PUT /{index} bodies).
+        let touches_aliases = touches(|c| {
+            matches!(
+                c,
+                Command::AliasActions { .. }
+                    | Command::RetireStream { .. }
+                    | Command::EnsureStream { .. }
+                    | Command::CreateIndex { .. }
+            )
+        });
+        let touches_templates = touches(|c| {
+            matches!(
+                c,
+                Command::PutIndexTemplate { .. }
+                    | Command::PutComponentTemplate { .. }
+                    | Command::PutLegacyTemplate { .. }
+                    | Command::DeleteTemplates { .. }
+            )
+        });
         let (batch, replies) = tokio::task::spawn_blocking(move || {
             let replies = store.write(|txn| {
                 let (applied, _) = applied_state(txn)?;
@@ -220,6 +242,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         })
         .await
         .map_err(io_err)??;
+        // Committed: readers caching these re-read them.
+        if touches_aliases {
+            self.store.bump_alias_generation();
+        }
+        if touches_templates {
+            self.store.bump_template_generation();
+        }
         for ((_, responder), reply) in batch.into_iter().zip(replies) {
             if let Some(r) = responder {
                 r.send(reply);

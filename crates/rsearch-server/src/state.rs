@@ -59,6 +59,14 @@ pub struct AppState {
     /// `_msearch` refresh resolves `logs-*` once per TTL instead of one
     /// `list_streams` query per header/body pair per viewer.
     pub stream_names: Arc<std::sync::Mutex<Option<(Arc<Vec<String>>, std::time::Instant)>>>,
+    /// The alias map, tagged with the metastore alias generation it was
+    /// read at (see `cached_aliases`).
+    #[allow(clippy::type_complexity)]
+    pub aliases: Arc<std::sync::Mutex<Option<(u64, Arc<crate::aliases::AliasMap>)>>>,
+    /// Every index template, tagged with the metastore template generation
+    /// it was read at (see `cached_templates`).
+    #[allow(clippy::type_complexity)]
+    pub templates: Arc<std::sync::Mutex<Option<(u64, Arc<rsearch_metastore::TemplateSet>)>>>,
     /// Stream → keyword-mapped field names (its Loki "labels"), cached
     /// briefly: the Loki endpoints and every tail poll would otherwise
     /// hit the metastore once per stream per request.
@@ -102,6 +110,8 @@ impl AppState {
             reconcile: None,
             split_cache: None,
             stream_names: Arc::new(std::sync::Mutex::new(None)),
+            aliases: Arc::new(std::sync::Mutex::new(None)),
+            templates: Arc::new(std::sync::Mutex::new(None)),
             label_fields: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }

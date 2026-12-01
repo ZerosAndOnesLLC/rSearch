@@ -513,7 +513,7 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
   to document mode, (b) promote log→document on the first `_id` write,
   (c) keep the policy.
 
-- [ ] 16.0 Implement D1(a) — `?refresh=`/`_refresh` cut log-mode streams too —
+- [x] 16.0 Implement D1(a) — `?refresh=`/`_refresh` cut log-mode streams too —
       and D2(b) — the first `_id` write (`_doc/{id}`, `_create`, bulk
       `index`/`create` with `_id`, `_update`, `delete`) promotes a log-mode
       stream to document mode (Raft command, worker rebinds; docs already in
@@ -523,13 +523,13 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       fan-out merged with the existing split merge (sort/aggs/scroll/
       search_after across streams); auth re-check per expanded stream;
       `_index` on each hit. Prerequisite for aliases and templates.
-- [ ] 16.2 Aliases: `PUT/POST/DELETE /{index}/_alias(es)/{name}`,
+- [x] 16.2 Aliases: `PUT/POST/DELETE /{index}/_alias(es)/{name}`,
       `POST /_aliases` (add/remove/remove_index actions, `is_write_index`,
       `filter`, `routing` accepted), `GET /_alias[/{name}]`,
       `HEAD /_alias/{name}`, `/{index}/_alias`; aliases resolve in search,
       count, msearch, bulk/doc writes (write index), `_cat/aliases`. Raft
       table `aliases`.
-- [ ] 16.3 Index templates: `_index_template` (composable, priority,
+- [x] 16.3 Index templates: `_index_template` (composable, priority,
       `index_patterns`, `template.settings/mappings/aliases`, `composed_of`),
       `_component_template`, legacy `_template`; applied on create and
       auto-create; `_index_template/_simulate[_index]`; `_cat/templates`.
@@ -576,5 +576,16 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       `geo_point` (+ `geo_*` queries), `term_vector` (store, enable 16.5's
       `_termvectors`), `knn_vector` only if we take on vector search (out of
       scope otherwise).
+- [ ] 16.13b Custom date `format` on `date` fields (decided 2026-12-01:
+      keep rejecting non-default formats until this lands; never accept
+      a format rSearch cannot honor). Java/OpenSearch pattern subset
+      (`yyyy-MM-dd HH:mm:ss`, `yyyy-MM-dd`, `||` alternatives, named
+      formats like `strict_date_optional_time`, `epoch_millis`,
+      `epoch_second`, `basic_date`), applied at ingest (parse to the
+      stored millis), in range/term queries and date-math, and in
+      `_source`-independent outputs (`docvalue_fields`, aggregation
+      `key_as_string`). Unblocks the 3 template spec stories
+      (`indices/index_template`, `indices/component_template`,
+      `_core/template`) that only fail on this.
 - [ ] 16.14 Rerun the spec runner, then OpenSearch Benchmark, then the YAML
       REST tests (conformance steps 2 and 3).

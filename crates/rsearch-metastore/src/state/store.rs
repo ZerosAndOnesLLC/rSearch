@@ -18,6 +18,13 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"RSMETA01";
 pub(crate) struct StateStore {
     path: PathBuf,
     db: Arc<RwLock<Arc<Database>>>,
+    /// Bumped after every committed change to the alias table (and on
+    /// snapshot install), so readers can cache the alias map and re-read
+    /// it only when this moves. In memory only: it starts at 0 per
+    /// process, which every reader cache treats as "not yet loaded".
+    alias_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The same, for the template tables.
+    template_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn create_tables(db: &Database) -> StoreResult<()> {
@@ -39,7 +46,31 @@ impl StateStore {
         Ok(Self {
             path: path.to_path_buf(),
             db: Arc::new(RwLock::new(Arc::new(db))),
+            alias_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            template_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
+    }
+
+    /// See the `alias_generation` field.
+    pub(crate) fn alias_generation(&self) -> u64 {
+        self.alias_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Mark the alias table changed. Call after the change committed.
+    pub(crate) fn bump_alias_generation(&self) {
+        self.alias_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// See the `template_generation` field.
+    pub(crate) fn template_generation(&self) -> u64 {
+        self.template_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Mark the template tables changed. Call after the change committed.
+    pub(crate) fn bump_template_generation(&self) {
+        self.template_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     fn current(&self) -> Arc<Database> {
@@ -134,6 +165,9 @@ impl StateStore {
             std::fs::File::open(dir)?.sync_all()?;
         }
         *guard = Arc::new(Database::create(&self.path)?);
+        drop(guard);
+        self.bump_alias_generation();
+        self.bump_template_generation();
         Ok(())
     }
 }

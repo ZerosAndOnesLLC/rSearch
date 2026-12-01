@@ -102,6 +102,11 @@ pub struct SearchRequest {
     pub ignore_unavailable: bool,
     /// ES query DSL clause; defaults to `match_all`.
     pub query: Value,
+    /// Per-stream filters from aliases (OpenSearch alias `filter`): a
+    /// stream listed here only matches documents that also match its
+    /// filter. Streams reached directly, or through an unfiltered alias,
+    /// have no entry.
+    pub stream_filters: HashMap<String, Value>,
     /// Result offset (pagination); from+size is capped at 10k.
     pub from: usize,
     /// Page size; defaults to 10.
@@ -231,6 +236,7 @@ impl SearchRequest {
             streams: vec![stream.to_string()],
             ignore_unavailable: false,
             query,
+            stream_filters: HashMap::new(),
             from,
             size,
             sort,
@@ -265,6 +271,10 @@ struct StreamPlan {
     tombstones: Option<Arc<Vec<Tombstone>>>,
     /// Sort resolved against this stream's mapping and dynamic fields.
     sort: SortPlan,
+    /// The request's query, with the stream's alias filter applied.
+    query: Arc<Value>,
+    /// Whether `query` is exactly `match_all` (see the H3 shortcut).
+    match_all: bool,
 }
 
 /// The `_shards` section: one entry per split searched, plus one failed
@@ -614,6 +624,7 @@ impl SearchService {
                 streams: vec![stream.to_string()],
                 ignore_unavailable: false,
                 query: json!({"ids": {"values": chunk}}),
+                stream_filters: HashMap::new(),
                 from: 0,
                 size: MAX_RESULT_WINDOW,
                 sort: SortSpec::Timestamp { desc: true },
@@ -705,11 +716,24 @@ impl SearchService {
                 }))
             }
         };
+        let query = match request.stream_filters.get(&cached.record.name) {
+            Some(filter) => json!({"bool": {"must": [request.query.clone()], "filter": [filter.clone()]}}),
+            None => request.query.clone(),
+        };
+        // Whether the query is exactly match_all — lets fully-covered
+        // splits report their doc_count instead of running Count over the
+        // whole corpus (H3).
+        let match_all = query
+            .as_object()
+            .and_then(|o| o.keys().next().map(|k| k == "match_all"))
+            .unwrap_or(false);
         Ok(Ok(StreamPlan {
             cached,
             aggregations,
             tombstones,
             sort,
+            query: Arc::new(query),
+            match_all,
         }))
     }
 
@@ -789,14 +813,6 @@ impl SearchService {
         let has_aggs = request.aggs.is_some();
 
         let fetch_limit = request.from + request.size;
-        let query = Arc::new(request.query.clone());
-        // Whether the query is exactly match_all — lets fully-covered
-        // splits report their doc_count instead of running Count over the
-        // whole corpus (H3).
-        let is_match_all = query
-            .as_object()
-            .and_then(|o| o.keys().next().map(|k| k == "match_all"))
-            .unwrap_or(false);
 
         // Open readers and search all splits concurrently (bounded), in
         // split order so split_idx stays meaningful.
@@ -811,8 +827,8 @@ impl SearchService {
             .enumerate()
             .map(|(idx, split)| {
                 let this = &*self;
-                let query = query.clone();
                 let stream_plan = &plans[split_stream[idx]];
+                let query = stream_plan.query.clone();
                 let aggregations = stream_plan.aggregations.clone();
                 let tombstones = &stream_plan.tombstones;
                 let plan = &stream_plan.sort;
@@ -830,7 +846,7 @@ impl SearchService {
                 // A split fully inside [t_start, t_end] needs no filtering
                 // for a match_all query — its whole doc_count matches, so it
                 // reports its count without scanning (H3).
-                let fully_covered = is_match_all
+                let fully_covered = stream_plan.match_all
                     && t_start.map(|s| split.time_start_millis >= s).unwrap_or(true)
                     && t_end.map(|e| split.time_end_millis <= e).unwrap_or(true);
                 // A split lying entirely on the already-paged side of the

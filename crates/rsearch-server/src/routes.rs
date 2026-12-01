@@ -150,6 +150,84 @@ pub fn router(state: AppState) -> Router {
                 .delete(search_api::delete_index),
         )
         .route("/_cat/indices", get(crate::admin_api::cat_indices))
+        .route("/_cat/aliases", get(crate::alias_api::cat_aliases))
+        .route("/_cat/aliases/{name}", get(crate::alias_api::cat_aliases_named))
+        // Index templates (16.3). GET also answers HEAD.
+        .route("/_cat/templates", get(crate::template_api::cat_templates))
+        .route("/_cat/templates/{name}", get(crate::template_api::cat_templates_named))
+        .route("/_index_template", get(crate::template_api::get_index_templates))
+        .route(
+            "/_index_template/{name}",
+            get(crate::template_api::get_index_template)
+                .put(crate::template_api::put_index_template)
+                .post(crate::template_api::put_index_template)
+                .delete(crate::template_api::delete_index_template),
+        )
+        .route("/_index_template/_simulate", post(crate::template_api::simulate_body))
+        .route("/_index_template/_simulate/{name}", post(crate::template_api::simulate_named))
+        .route(
+            "/_index_template/_simulate_index/{name}",
+            post(crate::template_api::simulate_index),
+        )
+        .route("/_component_template", get(crate::template_api::get_component_templates))
+        .route(
+            "/_component_template/{name}",
+            get(crate::template_api::get_component_template)
+                .put(crate::template_api::put_component_template)
+                .post(crate::template_api::put_component_template)
+                .delete(crate::template_api::delete_component_template),
+        )
+        .route("/_template", get(crate::template_api::get_legacy_templates))
+        .route(
+            "/_template/{name}",
+            get(crate::template_api::get_legacy_template)
+                .put(crate::template_api::put_legacy_template)
+                .post(crate::template_api::put_legacy_template)
+                .delete(crate::template_api::delete_legacy_template),
+        )
+        // Aliases (16.2). GET also answers HEAD.
+        .route(
+            "/_alias",
+            get(crate::alias_api::get_all_aliases).put(crate::alias_api::put_alias_body),
+        )
+        .route(
+            "/_aliases",
+            get(crate::alias_api::get_all_aliases).post(crate::alias_api::post_aliases),
+        )
+        .route(
+            "/_alias/{name}",
+            get(crate::alias_api::get_alias_named)
+                .put(crate::alias_api::put_alias_named)
+                .post(crate::alias_api::put_alias_named),
+        )
+        .route(
+            "/_aliases/{name}",
+            axum::routing::put(crate::alias_api::put_alias_named).post(crate::alias_api::put_alias_named),
+        )
+        .route(
+            "/{index}/_alias",
+            get(crate::alias_api::get_index_aliases)
+                .put(crate::alias_api::put_index_alias_body)
+                .post(crate::alias_api::put_index_alias_body),
+        )
+        .route(
+            "/{index}/_aliases",
+            axum::routing::put(crate::alias_api::put_index_alias_body)
+                .post(crate::alias_api::put_index_alias_body),
+        )
+        .route(
+            "/{index}/_alias/{name}",
+            get(crate::alias_api::get_index_alias)
+                .put(crate::alias_api::put_index_alias)
+                .post(crate::alias_api::put_index_alias)
+                .delete(crate::alias_api::delete_index_alias),
+        )
+        .route(
+            "/{index}/_aliases/{name}",
+            axum::routing::put(crate::alias_api::put_index_alias)
+                .post(crate::alias_api::put_index_alias)
+                .delete(crate::alias_api::delete_index_alias),
+        )
         .route("/_rsearch/routing_rules", get(crate::admin_api::list_rules))
         .route(
             "/_rsearch/routing_rules/{name}",

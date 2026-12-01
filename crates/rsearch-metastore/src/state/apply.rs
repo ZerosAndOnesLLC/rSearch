@@ -2,8 +2,10 @@
 //! logical failure (`Reply::Err`) never leaves a partial change behind;
 //! `StoreError`s abort the whole write transaction.
 
+use super::apply_alias as alias;
 use super::apply_cluster as cluster;
 use super::apply_data as data;
+use super::apply_template as template;
 use super::command::{ApplyError, Command, Reply};
 use super::txn::{StoreResult, TxnMut};
 
@@ -17,6 +19,7 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
             mapping,
         } => data::update_stream_mapping(txn, now, name, expected.as_ref(), mapping),
         Command::SetStreamMode { name, mode } => data::set_stream_mode(txn, now, name, *mode),
+        Command::PromoteStreamToDocument { name } => data::promote_stream_to_document(txn, now, name),
         Command::SetStreamRetention {
             name,
             retention_hours,
@@ -126,6 +129,23 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
             copy,
         } => cluster::create_routing_rule(txn, now, name, field, op, value, target_stream, *copy),
         Command::DeleteRoutingRule { name } => cluster::delete_routing_rule(txn, name),
+        Command::AliasActions { actions } => alias::alias_actions(txn, now, actions),
+        Command::CreateIndex {
+            name,
+            mode,
+            mapping,
+            aliases,
+        } => template::create_index(txn, now, name, *mode, mapping.as_ref(), aliases),
+        Command::PutIndexTemplate { name, template: t, create } => {
+            template::put_index_template(txn, name, t, *create)
+        }
+        Command::PutComponentTemplate { name, template: t, create } => {
+            template::put_component_template(txn, name, t, *create)
+        }
+        Command::PutLegacyTemplate { name, template: t, create } => {
+            template::put_legacy_template(txn, name, t, *create)
+        }
+        Command::DeleteTemplates { kind, pattern } => template::delete_templates(txn, *kind, pattern),
         Command::CreateScroll {
             id,
             stream,

@@ -529,7 +529,8 @@ pub struct IngestConfig {
     /// pattern may be negated with `-` and the first match wins
     /// (`"-audit-*,+*"`). Turning it off is what makes a client's
     /// "recreate the index with my mappings" path reachable, instead of
-    /// the write silently succeeding into a log-mode index (issue #87).
+    /// the write silently creating an index with inferred mappings
+    /// (issue #87).
     pub auto_create_index: String,
     /// Spread `/_bulk` batches round-robin across live ingest peers
     /// instead of indexing every batch on the node the client happens to

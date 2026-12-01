@@ -65,6 +65,14 @@ async fn run_one(state: AppState, body: String, refresh: bool) -> Response {
         .as_u64()
         .and_then(|s| StatusCode::from_u16(s as u16).ok())
         .unwrap_or(StatusCode::OK);
+    // A failed item is reported in OpenSearch's error envelope, as the
+    // single-document APIs do.
+    if let Some(error) = item.get("error").and_then(Value::as_object) {
+        let mut error = error.clone();
+        let cause = Value::Object(error.clone());
+        error.insert("root_cause".to_string(), json!([cause]));
+        return (status, Json(json!({"error": error, "status": status.as_u16()}))).into_response();
+    }
     let mut body = item;
     if let Some(obj) = body.as_object_mut() {
         obj.remove("status");
@@ -92,8 +100,13 @@ pub async fn put_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<DocParams>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
+    let index = match doc_target(&state, &index, true, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let doc = match parse_doc(&body) {
         Ok(doc) => doc,
         Err(response) => return response,
@@ -121,8 +134,13 @@ pub async fn post_doc(
     State(state): State<AppState>,
     Path(index): Path<String>,
     Query(params): Query<DocParams>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
+    let index = match doc_target(&state, &index, true, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let doc = match parse_doc(&body) {
         Ok(doc) => doc,
         Err(response) => return response,
@@ -140,8 +158,13 @@ pub async fn create_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<DocParams>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
+    let index = match doc_target(&state, &index, true, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let doc = match parse_doc(&body) {
         Ok(doc) => doc,
         Err(response) => return response,
@@ -160,8 +183,13 @@ pub async fn update_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<DocParams>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
+    let index = match doc_target(&state, &index, true, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let body = match parse_doc(&body) {
         Ok(doc) => doc,
         Err(response) => return response,
@@ -179,7 +207,12 @@ pub async fn delete_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<DocParams>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
 ) -> Response {
+    let index = match doc_target(&state, &index, true, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     // A delete is a tombstone: visible on this node at once, so there is
     // no buffer to cut — but honoring the flag keeps clients uniform.
     run_one(
@@ -200,11 +233,62 @@ fn lookup_error(e: SearchError, index: &str) -> Response {
     }
 }
 
+/// Resolve the path index of a single-document API: an alias becomes its
+/// write index (`write`) or its only index (reads), with OpenSearch's 400
+/// when it has none. A scoped identity must be allowed the index the
+/// request lands in, not just the name it used.
+async fn doc_target(
+    state: &AppState,
+    index: &str,
+    write: bool,
+    identity: Option<&axum::Extension<crate::auth::Identity>>,
+) -> Result<String, crate::alias_api::Reject> {
+    let aliases = state
+        .cached_aliases()
+        .await
+        .map_err(|e| Box::new(error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("metastore unavailable: {e}"))))?;
+    let resolved = if write {
+        aliases.write_index(index)
+    } else {
+        aliases.single_index(index)
+    };
+    let target = match resolved {
+        None => return Ok(index.to_string()),
+        Some(Ok(target)) => target,
+        Some(Err(reason)) => {
+            return Err(Box::new(crate::search_api::es_error(
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                &reason,
+            )));
+        }
+    };
+    if let Some(axum::Extension(identity)) = identity
+        && !identity.is_admin
+        && !identity.allows_stream(&target)
+    {
+        return Err(Box::new(crate::search_api::es_error(
+            StatusCode::FORBIDDEN,
+            "security_exception",
+            &format!(
+                "identity '{}' is not permitted to access index [{target}]",
+                identity.name
+            ),
+        )));
+    }
+    Ok(target)
+}
+
 /// GET /{index}/_doc/{id}
 pub async fn get_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
 ) -> Response {
+    let index = match doc_target(&state, &index, false, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let Some(lookup) = &state.doc_lookup else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -233,7 +317,12 @@ pub async fn get_doc(
 pub async fn head_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
 ) -> Response {
+    let index = match doc_target(&state, &index, false, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return r.status().into_response(),
+    };
     let Some(lookup) = &state.doc_lookup else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -251,7 +340,12 @@ pub async fn head_doc(
 pub async fn get_source(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
 ) -> Response {
+    let index = match doc_target(&state, &index, false, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let Some(lookup) = &state.doc_lookup else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -282,8 +376,13 @@ const DELETE_BY_QUERY_MAX_ROUNDS: usize = 10_000;
 pub async fn delete_by_query(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    identity: Option<axum::Extension<crate::auth::Identity>>,
     body: String,
 ) -> Response {
+    let index = match doc_target(&state, &index, false, identity.as_ref()).await {
+        Ok(index) => index,
+        Err(r) => return *r,
+    };
     let started = std::time::Instant::now();
     let Some(lookup) = state.doc_lookup.clone() else {
         return error_response(
@@ -320,6 +419,7 @@ pub async fn delete_by_query(
             streams: vec![index.clone()],
             ignore_unavailable: false,
             query: query.clone(),
+            stream_filters: Default::default(),
             from: 0,
             size: DELETE_BY_QUERY_PAGE,
             sort: rsearch_search::SortSpec::Timestamp { desc: true },

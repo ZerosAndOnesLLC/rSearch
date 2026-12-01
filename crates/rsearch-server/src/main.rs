@@ -2,12 +2,15 @@
 //! exposing the OpenSearch- and Loki-compatible HTTP APIs.
 
 mod admin_api;
+mod alias_api;
+mod aliases;
 mod allocator;
 mod alerts_api;
 mod auth;
 mod auth_api;
 mod bulk_api;
 mod bulk_forward;
+mod cat_api;
 mod control;
 mod doc_api;
 mod internal_api;
@@ -17,6 +20,7 @@ mod metrics;
 mod placement;
 mod reconcile;
 mod refresh_api;
+mod template_api;
 mod routes;
 mod search_api;
 mod state;

@@ -130,6 +130,21 @@ fn stream_mode_is_fixed_once_data_exists() {
 }
 
 #[test]
+fn log_stream_promotes_to_document_with_data() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1, s, "s1", 0, 10, true);
+    let r = f.run(2, Command::PromoteStreamToDocument { name: "logs".into() });
+    assert!(matches!(r, Reply::Bool(true)), "a log stream with splits promotes");
+    let got = f.store.read(|t| read::get_stream(t, "logs")).unwrap().unwrap();
+    assert_eq!(got.mode, "document");
+    let again = f.run(3, Command::PromoteStreamToDocument { name: "logs".into() });
+    assert!(matches!(again, Reply::Bool(false)), "promotion is idempotent");
+    let missing = f.run(4, Command::PromoteStreamToDocument { name: "nope".into() });
+    assert_eq!(err(missing), ApplyError::StreamNotFound("nope".into()));
+}
+
+#[test]
 fn split_lifecycle_and_query_pruning() {
     let f = fixture();
     let s = f.stream("logs");
@@ -459,4 +474,280 @@ fn retried_request_returns_the_first_reply_without_reapplying() {
     f.run(1 + super::apply::REQUEST_DEDUP_MS + 1, Command::PurgeExpired { limit: 10 });
     let again = f.store.write(|t| apply_request(t, &req, 3)).unwrap();
     assert!(matches!(again, Reply::User(_, false)));
+}
+
+mod aliases {
+    use super::*;
+    use crate::types::{AliasAction, AliasProps};
+
+    fn add(indices: &[&str], alias: &str, props: AliasProps) -> AliasAction {
+        AliasAction::Add {
+            indices: indices.iter().map(|s| s.to_string()).collect(),
+            aliases: vec![alias.to_string()],
+            props,
+        }
+    }
+
+    fn remove(index: &str, alias: &str, must_exist: Option<bool>) -> AliasAction {
+        AliasAction::Remove {
+            indices: vec![index.to_string()],
+            aliases: vec![alias.to_string()],
+            must_exist,
+        }
+    }
+
+    fn act(f: &Fixture, actions: Vec<AliasAction>) -> Reply {
+        f.run(0, Command::AliasActions { actions })
+    }
+
+    fn pairs(f: &Fixture) -> Vec<(String, String)> {
+        f.store
+            .read(super::super::apply_alias::all_aliases)
+            .unwrap()
+            .into_keys()
+            .collect()
+    }
+
+    fn p(a: &str, i: &str) -> (String, String) {
+        (a.to_string(), i.to_string())
+    }
+
+    #[test]
+    fn add_remove_and_globs() {
+        let f = fixture();
+        f.stream("al-a");
+        f.stream("al-b");
+        assert!(matches!(act(&f, vec![add(&["al-*"], "x", AliasProps::default())]), Reply::Names(v) if v.is_empty()));
+        assert_eq!(pairs(&f), [p("x", "al-a"), p("x", "al-b")]);
+        // Remove by alias glob from one index.
+        assert!(matches!(act(&f, vec![remove("al-a", "x*", None)]), Reply::Names(_)));
+        assert_eq!(pairs(&f), [p("x", "al-b")]);
+        // Missing alias: 404 unless must_exist=false.
+        assert!(matches!(
+            act(&f, vec![remove("al-a", "nope", None)]),
+            Reply::Err(ApplyError::AliasesMissing(a)) if a == "nope"
+        ));
+        assert!(matches!(act(&f, vec![remove("al-a", "nope", Some(false))]), Reply::Names(_)));
+        // Unknown index.
+        assert!(matches!(
+            act(&f, vec![add(&["zz"], "y", AliasProps::default())]),
+            Reply::Err(ApplyError::IndexNotFound(i)) if i == "zz"
+        ));
+    }
+
+    #[test]
+    fn a_failed_request_changes_nothing() {
+        let f = fixture();
+        f.stream("al-a");
+        f.stream("al-b");
+        let w = AliasProps {
+            is_write_index: Some(true),
+            ..Default::default()
+        };
+        act(&f, vec![add(&["al-a"], "x", w.clone())]);
+        // The first action would apply, the second breaks the
+        // one-write-index rule: neither lands.
+        let r = act(
+            &f,
+            vec![add(&["al-a"], "y", AliasProps::default()), add(&["al-b"], "x", w)],
+        );
+        assert!(
+            matches!(&r, Reply::Err(ApplyError::MultipleWriteIndices { alias, indices })
+                if alias == "x" && indices == &["al-a", "al-b"]),
+            "{r:?}"
+        );
+        assert_eq!(pairs(&f), [p("x", "al-a")]);
+    }
+
+    #[test]
+    fn names_are_validated_and_exclusive() {
+        let f = fixture();
+        f.stream("al-a");
+        for bad in ["_x", "-x", "a*b", "a,b", "a b"] {
+            assert!(matches!(
+                act(&f, vec![add(&["al-a"], bad, AliasProps::default())]),
+                Reply::Err(ApplyError::InvalidAliasName(_))
+            ));
+        }
+        // An alias cannot take an index's name, nor an index an alias's.
+        assert!(matches!(
+            act(&f, vec![add(&["al-a"], "al-a", AliasProps::default())]),
+            Reply::Err(ApplyError::InvalidAliasName(_))
+        ));
+        act(&f, vec![add(&["al-a"], "x", AliasProps::default())]);
+        assert!(matches!(
+            f.run(0, Command::EnsureStream { name: "x".into(), mode: None }),
+            Reply::Err(ApplyError::IndexNameIsAlias(n)) if n == "x"
+        ));
+    }
+
+    #[test]
+    fn deleting_an_index_drops_its_aliases() {
+        let f = fixture();
+        f.stream("al-a");
+        f.stream("al-b");
+        act(&f, vec![add(&["al-a", "al-b"], "x", AliasProps::default())]);
+        f.run(1, Command::RetireStream { name: "al-a".into() });
+        assert_eq!(pairs(&f), [p("x", "al-b")]);
+        // remove_index deletes the index itself, atomically with the rest.
+        let r = act(
+            &f,
+            vec![
+                add(&["al-b"], "y", AliasProps::default()),
+                AliasAction::RemoveIndex {
+                    indices: vec!["al-b".into()],
+                },
+            ],
+        );
+        assert!(matches!(&r, Reply::Names(v) if v == &["al-b"]), "{r:?}");
+        assert!(pairs(&f).is_empty());
+        assert!(f.store.read(|t| read::get_stream(t, "al-b")).unwrap().is_none());
+    }
+}
+
+mod templates {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::state::apply_template::TemplateKind;
+    use crate::templates::{ComponentTemplate, IndexTemplate, TemplateBody};
+    use crate::types::AliasProps;
+    use serde_json::json;
+
+    fn body(mapping: serde_json::Value, aliases: &[(&str, bool)], mode: Option<&str>) -> TemplateBody {
+        TemplateBody {
+            settings: mode.map(|m| json!({"index": {"mode": m}})),
+            mappings: Some(mapping.clone()),
+            canonical_mappings: Some(mapping),
+            aliases: Some(
+                aliases
+                    .iter()
+                    .map(|(a, w)| {
+                        (
+                            a.to_string(),
+                            AliasProps {
+                                is_write_index: w.then_some(true),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn put(f: &Fixture, name: &str, t: IndexTemplate) -> Reply {
+        f.run(0, Command::PutIndexTemplate { name: name.into(), template: t, create: false })
+    }
+
+    fn rejected(r: &Reply) -> Option<(u16, String)> {
+        match r {
+            Reply::Err(ApplyError::Rejected { status, reason, .. }) => Some((*status, reason.clone())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn auto_create_applies_the_matching_template() {
+        let f = fixture();
+        let r = f.run(
+            0,
+            Command::PutComponentTemplate {
+                name: "c".into(),
+                template: ComponentTemplate {
+                    template: body(json!({"properties": {"a": {"type": "keyword"}}}), &[], None),
+                    ..Default::default()
+                },
+                create: false,
+            },
+        );
+        assert!(matches!(r, Reply::Unit), "{r:?}");
+        let t = IndexTemplate {
+            index_patterns: vec!["t-*".into()],
+            composed_of: vec!["c".into()],
+            template: Some(body(json!({"properties": {"b": {"type": "long"}}}), &[("ta", true)], Some("document"))),
+            ..Default::default()
+        };
+        assert!(matches!(put(&f, "tp", t), Reply::Unit));
+        let Reply::Stream(row) = f.run(0, Command::EnsureStream { name: "t-1".into(), mode: Some(StreamMode::Log) }) else {
+            panic!()
+        };
+        assert_eq!(row.mode, "document");
+        assert_eq!(row.mapping, json!({"properties": {"a": {"type": "keyword"}, "b": {"type": "long"}}}));
+        let aliases = f.store.read(super::super::apply_alias::all_aliases).unwrap();
+        assert!(aliases.contains_key(&("ta".to_string(), "t-1".to_string())));
+        // A second match would give `ta` two write indices: the creation
+        // fails as a whole, as in OpenSearch.
+        let r = f.run(0, Command::EnsureStream { name: "t-2".into(), mode: None });
+        assert!(matches!(r, Reply::Err(ApplyError::MultipleWriteIndices { .. })), "{r:?}");
+        assert!(f.store.read(|t| read::get_stream(t, "t-2")).unwrap().is_none());
+        // Non-matching names are untouched.
+        let Reply::Stream(row) = f.run(0, Command::EnsureStream { name: "other".into(), mode: None }) else {
+            panic!()
+        };
+        assert_eq!((row.mode.as_str(), row.mapping), ("log", json!({})));
+    }
+
+    #[test]
+    fn template_rules() {
+        let f = fixture();
+        let missing = IndexTemplate {
+            index_patterns: vec!["a*".into()],
+            composed_of: vec!["nope".into()],
+            ..Default::default()
+        };
+        assert_eq!(rejected(&put(&f, "m", missing)).unwrap().0, 400);
+        let a = IndexTemplate {
+            index_patterns: vec!["a*".into()],
+            priority: Some(5),
+            ..Default::default()
+        };
+        assert!(matches!(put(&f, "a", a.clone()), Reply::Unit));
+        // Same priority, overlapping patterns: refused; replacing itself is fine.
+        let b = IndexTemplate {
+            index_patterns: vec!["ab*".into()],
+            priority: Some(5),
+            ..Default::default()
+        };
+        assert!(rejected(&put(&f, "b", b)).unwrap().1.contains("same priority [5]"));
+        assert!(matches!(put(&f, "a", a.clone()), Reply::Unit));
+        let r = f.run(0, Command::PutIndexTemplate { name: "a".into(), template: a, create: true });
+        assert_eq!(rejected(&r).unwrap().1, "index template [a] already exists");
+        // A component in use cannot be deleted.
+        f.run(0, Command::PutComponentTemplate { name: "c".into(), template: Default::default(), create: false });
+        put(
+            &f,
+            "u",
+            IndexTemplate {
+                index_patterns: vec!["u*".into()],
+                composed_of: vec!["c".into()],
+                ..Default::default()
+            },
+        );
+        let r = f.run(0, Command::DeleteTemplates { kind: TemplateKind::Component, pattern: "c".into() });
+        assert!(rejected(&r).unwrap().1.contains("still in use by index templates [u]"));
+        let r = f.run(0, Command::DeleteTemplates { kind: TemplateKind::Index, pattern: "*".into() });
+        assert!(matches!(&r, Reply::Names(n) if n.len() == 2), "{r:?}");
+        let r = f.run(0, Command::DeleteTemplates { kind: TemplateKind::Index, pattern: "a".into() });
+        assert_eq!(rejected(&r).unwrap(), (404, "index_template [a] missing".to_string()));
+    }
+
+    #[test]
+    fn create_index_is_all_or_nothing() {
+        let f = fixture();
+        f.stream("taken");
+        let mut aliases = BTreeMap::new();
+        aliases.insert("taken".to_string(), AliasProps::default());
+        let r = f.run(
+            0,
+            Command::CreateIndex { name: "n".into(), mode: StreamMode::Document, mapping: None, aliases },
+        );
+        assert!(matches!(r, Reply::Err(ApplyError::InvalidAliasName(_))), "{r:?}");
+        assert!(f.store.read(|t| read::get_stream(t, "n")).unwrap().is_none());
+        let r = f.run(
+            0,
+            Command::CreateIndex { name: "taken".into(), mode: StreamMode::Document, mapping: None, aliases: BTreeMap::new() },
+        );
+        assert!(matches!(r, Reply::StreamCreated(_, false)), "{r:?}");
+    }
 }
