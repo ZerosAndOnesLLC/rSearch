@@ -105,6 +105,10 @@ pub(crate) enum Command {
         mapping: serde_json::Value,
     },
     SetStreamMode { name: String, mode: StreamMode },
+    /// Switch a log-mode stream to document mode whatever it holds (the
+    /// first `_id` write, Phase 16.0). Idempotent: `Bool(true)` when it
+    /// changed the mode, `Bool(false)` when the stream already was one.
+    PromoteStreamToDocument { name: String },
     SetStreamRetention { name: String, retention_hours: Option<i32> },
     RetireStream { name: String },
     PurgeDeletedStreams { limit: u64 },
@@ -235,6 +239,7 @@ impl Command {
             Command::EnsureStream { .. } => "ensure_stream",
             Command::UpdateStreamMapping { .. } => "update_stream_mapping",
             Command::SetStreamMode { .. } => "set_stream_mode",
+            Command::PromoteStreamToDocument { .. } => "promote_stream_to_document",
             Command::SetStreamRetention { .. } => "set_stream_retention",
             Command::RetireStream { .. } => "retire_stream",
             Command::PurgeDeletedStreams { .. } => "purge_deleted_streams",

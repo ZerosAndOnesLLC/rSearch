@@ -513,7 +513,7 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
   to document mode, (b) promote log→document on the first `_id` write,
   (c) keep the policy.
 
-- [ ] 16.0 Implement D1(a) — `?refresh=`/`_refresh` cut log-mode streams too —
+- [x] 16.0 Implement D1(a) — `?refresh=`/`_refresh` cut log-mode streams too —
       and D2(b) — the first `_id` write (`_doc/{id}`, `_create`, bulk
       `index`/`create` with `_id`, `_update`, `delete`) promotes a log-mode
       stream to document mode (Raft command, worker rebinds; docs already in

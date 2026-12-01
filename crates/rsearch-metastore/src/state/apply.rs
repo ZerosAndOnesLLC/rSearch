@@ -19,6 +19,7 @@ pub(crate) fn apply<T: TxnMut>(txn: &T, now: i64, cmd: &Command) -> StoreResult<
             mapping,
         } => data::update_stream_mapping(txn, now, name, expected.as_ref(), mapping),
         Command::SetStreamMode { name, mode } => data::set_stream_mode(txn, now, name, *mode),
+        Command::PromoteStreamToDocument { name } => data::promote_stream_to_document(txn, now, name),
         Command::SetStreamRetention {
             name,
             retention_hours,

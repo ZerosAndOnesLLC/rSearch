@@ -129,6 +129,22 @@ async fn stream_mode_is_fixed_once_data_exists() {
 }
 
 #[tokio::test]
+async fn first_id_write_promotion_keeps_data() {
+    let (_d, ms) = metastore().await;
+    let stream = ms.ensure_stream("logs").await.unwrap();
+    ms.stage_split(&split(stream.id, "s1", "k")).await.unwrap();
+    assert!(ms.promote_stream_to_document("logs").await.unwrap());
+    let promoted = ms.get_stream("logs").await.unwrap();
+    assert!(promoted.is_document_mode());
+    assert_eq!(promoted.id, stream.id, "promotion keeps the stream row");
+    assert!(!ms.promote_stream_to_document("logs").await.unwrap(), "idempotent");
+    assert!(matches!(
+        ms.promote_stream_to_document("missing").await,
+        Err(MetastoreError::StreamNotFound(_))
+    ));
+}
+
+#[tokio::test]
 async fn split_state_machine() {
     let (_d, ms) = metastore().await;
     let guard = ms.try_acquire_leadership().await.unwrap().expect("single node leads");

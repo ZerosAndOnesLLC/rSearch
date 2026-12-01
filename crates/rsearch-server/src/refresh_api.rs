@@ -1,12 +1,12 @@
 //! `POST|GET /{index}/_refresh` and `/_refresh` (#80): cut the named
-//! document-mode streams' buffered batches on every ingest node and
+//! streams' buffered batches on every ingest node and
 //! return once those splits are published, so a search issued after the
 //! response sees every write acknowledged before the call. It is the
 //! flush `?refresh=` performs on a write, reachable through a client's
 //! index-management API (`indices.refresh`) when the caller does not own
-//! the original write. Log streams are acknowledged without a cut, the
-//! same policy `?refresh=` applies: a shipper cannot force a split per
-//! request.
+//! the original write. Log streams are cut too (Phase 16.0, D1a), the
+//! same as `?refresh=`: OpenSearch clients write then search, and the
+//! small splits a refresh leaves behind are merged later.
 //!
 //! Buffers are node-local, so the handling node flushes its own pipeline
 //! and asks every live ingest peer to do the same over the internal API
@@ -211,11 +211,7 @@ async fn refresh(
             ),
         );
     }
-    let to_flush: Vec<String> = targets
-        .iter()
-        .filter(|s| s.is_document_mode())
-        .map(|s| s.name.clone())
-        .collect();
+    let to_flush: Vec<String> = targets.iter().map(|s| s.name.clone()).collect();
     let failed = if to_flush.is_empty() {
         0
     } else {

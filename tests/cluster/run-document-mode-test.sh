@@ -2,7 +2,8 @@
 # Document-mode end-to-end test (phase 14, issue #34): one all-roles node
 # on the fs storage backend.
 # Proves: mode at creation, index/replace/delete by _id, ES _doc routes,
-# update/create semantics, ?refresh=wait_for, log streams unaffected,
+# update/create semantics, ?refresh=wait_for, a log stream promoted by
+# its first _id write (Phase 16.0),
 # compaction making deletes physical, tombstone purge, and least-privilege
 # keys (stream-scoped ingest key can create its index and write documents).
 set -euo pipefail
@@ -102,10 +103,10 @@ curl -s -XPOST "$U/_bulk?refresh=true" -H "$ND" --data-binary $'{"index":{"_inde
 code=$(curl -s -o /dev/null -w '%{http_code}' "$U/recs/_doc/buffered")
 [ "$code" = 200 ] || fail "refresh=true flushed the earlier write too (got $code)"
 
-say "log streams are unaffected"
-curl -s -XPOST "$U/logs/_bulk" -H "$ND" --data-binary $'{"index":{"_id":"x"}}\n{"message":"one"}\n{"index":{"_id":"x"}}\n{"message":"two"}\n{"delete":{"_id":"x"}}\n' | jq -e '.items[2].delete.status == 400 and (.items[2].delete.error.reason | test("log-mode"))' >/dev/null || fail "log stream rejects delete with guidance"
-code=$(curl -s -o /dev/null -w '%{http_code}' -XDELETE "$U/logs/_doc/x")
-[ "$code" = 400 ] || fail "_doc delete on log stream -> 400 (got $code)"
+say "a log stream's first _id write promotes it to document mode"
+curl -s -XPOST "$U/logs/_bulk?refresh=wait_for" -H "$ND" --data-binary $'{"index":{"_id":"x"}}\n{"message":"one"}\n{"index":{"_id":"x"}}\n{"message":"two"}\n{"delete":{"_id":"x"}}\n' | jq -e '[.items[]|.[]|.status] == [200,200,200]' >/dev/null || fail "id writes on a log stream are accepted"
+[ "$(curl -s "$U/_cat/indices" | jq -r '.[] | select(.index=="logs") | .mode')" = document ] || fail "promoted to document mode"
+[ "$(curl -s "$U/logs/_count" | jq .count)" = 0 ] || fail "x replaced then deleted"
 
 say "delete/update on a missing index are 404 (no implicit creation)"
 curl -s -XPOST "$U/_bulk" -H "$ND" --data-binary $'{"delete":{"_index":"nope","_id":"1"}}\n' | jq -e '.items[0].delete.status == 404' >/dev/null || fail "bulk delete on missing index -> 404"
@@ -120,7 +121,6 @@ curl -s -XPOST "$U/recs/_delete_by_query" -H "$J" -d '{"query":{"term":{"title":
 [ "$(ids recs)" = "a,buffered,c,d" ] || fail "ids after delete_by_query: $(ids recs)"
 
 say "compaction makes deletes physical; tombstones purge"
-# Log ingest of the 'x' docs above happens on the 30s window — irrelevant here.
 physical_docs() { # stream -> doc count over its published splits
   local sid; sid=$(meta_stream_id "$U" "$1")
   meta_dump "$U" splits | jq -s "[.[] | select(.value.stream_id == $sid and .value.state == \"published\") | .value.doc_count] | add // 0"

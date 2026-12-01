@@ -118,6 +118,26 @@ pub(crate) fn set_stream_mode<T: TxnMut>(
     Ok(Reply::Unit)
 }
 
+/// Log → document whatever the stream holds: its log splits already
+/// carry generated `_id`s and `_seq` stamps, so they read as documents
+/// that were never replaced. One-way; a document stream is left as is.
+pub(crate) fn promote_stream_to_document<T: TxnMut>(
+    txn: &T,
+    now: i64,
+    name: &str,
+) -> StoreResult<Reply> {
+    let Some(mut row) = live_stream(txn, name)? else {
+        return fail(ApplyError::StreamNotFound(name.to_string()));
+    };
+    if StreamMode::parse(&row.mode) == Some(StreamMode::Document) {
+        return Ok(Reply::Bool(false));
+    }
+    row.mode = StreamMode::Document.as_str().to_string();
+    row.updated_ms = now;
+    put_stream(txn, &row)?;
+    Ok(Reply::Bool(true))
+}
+
 pub(crate) fn set_stream_retention<T: TxnMut>(
     txn: &T,
     now: i64,

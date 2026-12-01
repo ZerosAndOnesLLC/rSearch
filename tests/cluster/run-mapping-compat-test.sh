@@ -2,7 +2,8 @@
 # OpenSearch-compatibility end-to-end test for issues #85, #86 and #87:
 # declared multi-fields, keyword normalizers, `case_insensitive` on
 # `term`, the full `strict_date_optional_time` grammar, malformed values
-# failing a document-mode write, the log-mode `_id` guard and
+# failing a document-mode write, refresh on log indices and the first
+# `_id` write promoting a log index (Phase 16.0), and
 # `action.auto_create_index`. One all-roles node on the fs backend.
 # Every expected shape below was taken from a real OpenSearch
 # 3.8.
@@ -50,8 +51,8 @@ code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 # hit count for a query body against $1
 hits() { curl -s "$U/$1/_count" -H "$J" -d "$2" | jq -r '.count // ("ERR:" + .error.type)'; }
 reason() { echo "$1" | jq -r '.error.root_cause[0].reason // .error.reason'; }
-# `?refresh` only cuts a split on document-mode indices, so a log-mode
-# write becomes searchable when its batch ages out (max_batch_secs).
+# Poll until a count matches (writes without `?refresh` become
+# searchable when their batch ages out).
 wait_hits() { for _ in $(seq 1 40); do [ "$(hits "$1" "$2")" = "$3" ] && return 0; pause 0.5; done; return 1; }
 
 say "#85 declared multi-fields are indexed"
@@ -179,22 +180,26 @@ say "  a log-mode index keeps ingesting, and counts what it dropped"
 curl -s -XPUT "$U/logs" -H "$J" -d '{"mappings":{"properties":{"d":{"type":"date"}}}}' >/dev/null
 [ "$(curl -s -XPOST "$U/logs/_bulk?refresh=wait_for" -H "$ND" --data-binary $'{"index":{}}\n{"d":"nonsense","msg":"kept"}\n' | jq -r '.errors')" = false ] \
   || fail "log-mode ingest must not start failing"
-wait_hits logs '{"query":{"match_all":{}}}' 1 || fail "the log document is still indexed"
+[ "$(hits logs '{"query":{"match_all":{}}}')" = 1 ] || fail "?refresh makes a log write searchable at once (16.0 D1a)"
 [ "$(hits logs '{"query":{"exists":{"field":"d"}}}')" = 0 ] || fail "the unparseable value is dropped"
 curl -s "$U/metrics" | grep -q '^rsearch_ingest_malformed_dropped_total 1$' \
   || fail "drop is counted: $(curl -s "$U/metrics" | grep malformed)"
 
-say "#87 an explicit _id is refused on a log-mode index"
-EXPECTED='index is not supported on log-mode index [logs]; create the index with {"settings":{"index":{"mode":"document"}}} to enable document-level writes'
-B=$(curl -s -XPOST "$U/logs/_bulk" -H "$ND" --data-binary $'{"index":{"_id":"a1"}}\n{"v":1}\n')
-[ "$(echo "$B" | jq -r '.items[0].index.status')" = 400 ] || fail "index with _id must be refused: $B"
-[ "$(echo "$B" | jq -r '.items[0].index.error.reason')" = "$EXPECTED" ] || fail "log-mode reason: $B"
-B=$(curl -s -XPOST "$U/logs/_bulk" -H "$ND" --data-binary $'{"create":{"_id":"a1"}}\n{"v":1}\n')
-[ "$(echo "$B" | jq -r '.items[0].create.status')" = 400 ] || fail "create with _id must be refused: $B"
-[ "$(code -XPUT "$U/logs/_doc/a1" -H "$J" -d '{"v":1}')" = 400 ] || fail "PUT _doc/{id} must be refused"
-[ "$(curl -s -XPOST "$U/logs/_bulk?refresh=wait_for" -H "$ND" --data-binary $'{"index":{}}\n{"v":1}\n' | jq -r '.errors')" = false ] \
-  || fail "a log write without an _id still works"
-wait_hits logs '{"query":{"match_all":{}}}' 2 || fail "only the id-less write landed"
+say "16.0 _refresh cuts a log index; the first _id write promotes it"
+curl -s -XPOST "$U/logs/_bulk" -H "$ND" --data-binary $'{"index":{}}\n{"v":0}\n' >/dev/null
+[ "$(curl -s -XPOST "$U/logs/_refresh" | jq -r '._shards.failed')" = 0 ] || fail "_refresh on a log index"
+[ "$(hits logs '{"query":{"match_all":{}}}')" = 2 ] || fail "_refresh makes buffered log writes searchable"
+[ "$(curl -s "$U/logs/_settings" | jq -r '.logs.settings.index.mode')" = log ] || fail "still a log index"
+[ "$(code -XPUT "$U/logs/_doc/a1?refresh=wait_for" -H "$J" -d '{"v":1}')" = 200 ] || fail "PUT _doc/{id} promotes"
+[ "$(curl -s "$U/logs/_settings" | jq -r '.logs.settings.index.mode')" = document ] \
+  || fail "the index is a document index after its first _id write"
+[ "$(hits logs '{"query":{"match_all":{}}}')" = 3 ] || fail "the log documents survive the promotion"
+B=$(curl -s -XPOST "$U/logs/_bulk?refresh=wait_for" -H "$ND" --data-binary $'{"index":{"_id":"a1"}}\n{"v":2}\n{"create":{"_id":"a1"}}\n{"v":3}\n{"index":{}}\n{"v":4}\n')
+[ "$(echo "$B" | jq -c '[.items[]|.[]|.status]')" = '[200,409,201]' ] || fail "document semantics after promotion: $B"
+[ "$(hits logs '{"query":{"match_all":{}}}')" = 4 ] || fail "a1 replaced, the id-less write added"
+LID=$(curl -s "$U/logs/_search" -H "$J" -d '{"query":{"term":{"msg.keyword":"kept"}}}' | jq -r '.hits.hits[0]._id')
+[ "$(code -XDELETE "$U/logs/_doc/$LID?refresh=wait_for")" = 200 ] || fail "a pre-promotion log document is deletable by its generated id"
+[ "$(hits logs '{"query":{"match_all":{}}}')" = 3 ] || fail "the deleted log document is hidden"
 say "  an _id into an index that does not exist yet creates a document index"
 [ "$(code -XPUT "$U/fresh/_doc/1?refresh=wait_for" -H "$J" -d '{"v":1}')" = 200 ] \
   || fail "an explicit _id must create the index it can work in"

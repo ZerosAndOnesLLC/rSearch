@@ -21,8 +21,8 @@ use crate::state::AppState;
 
 /// `?refresh=` on `_bulk` and the document routes: `true` / `wait_for`
 /// (treated alike — both wait until the written documents are searchable)
-/// or `false` / absent. Only document-mode streams honor it; log streams
-/// ignore it so a shipper that sets it can't force a split per request.
+/// or `false` / absent. Honored on every stream, log mode included
+/// (Phase 16.0, D1a): the cut is a small split the merger folds in later.
 pub fn parse_refresh(value: Option<&str>) -> bool {
     matches!(value, Some("true") | Some("wait_for") | Some(""))
 }
@@ -186,15 +186,6 @@ fn creation_refusal(e: &rsearch_metastore::MetastoreError) -> Option<(u16, &'sta
         M::IndexNameIsAlias(_) => Some((400, "invalid_index_name_exception", e.to_string())),
         _ => None,
     }
-}
-
-/// Reason given when `delete`/`update` hit a log-mode stream.
-fn log_mode_reason(action: &str, stream: &str) -> String {
-    format!(
-        "{action} is not supported on log-mode index [{stream}]; create the index with \
-         {{\"settings\":{{\"index\":{{\"mode\":\"document\"}}}}}} to enable \
-         document-level writes"
-    )
 }
 
 /// Per-item error for a failed lookup (closure over action/index/id).
@@ -556,6 +547,43 @@ async fn handle_bulk_local(
     }
     let items = kept;
 
+    // The first `_id` write into a log-mode index promotes it to document
+    // mode (Phase 16.0, decision D2b): `index`/`create` with an explicit
+    // id, `update`, `delete`. Its log splits already carry generated ids
+    // and sequences, so they simply read as documents never replaced.
+    // Done before any sequence is stamped, so this batch's writes order
+    // after everything the stream has published.
+    let mut to_promote: Vec<String> = items
+        .iter()
+        .filter(|(_, item)| match item.action {
+            BulkAction::Index | BulkAction::Create => item.explicit_id,
+            BulkAction::Update | BulkAction::Delete => true,
+        })
+        .filter(|(_, item)| {
+            infos
+                .get(&item.stream)
+                .is_some_and(|i| i.mode == StreamMode::Log)
+        })
+        .map(|(_, item)| item.stream.clone())
+        .collect();
+    to_promote.sort();
+    to_promote.dedup();
+    for stream in to_promote {
+        let info = match pipeline.promote_stream(&stream).await {
+            Ok(info) => info,
+            Err(e) => {
+                return Err(error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("metastore unavailable (promoting [{stream}] to document mode): {e}"),
+                ));
+            }
+        };
+        for service in [&state.search, &state.doc_lookup].into_iter().flatten() {
+            service.invalidate_stream(&stream);
+        }
+        infos.insert(stream, info);
+    }
+
     // Hybrid-clock causality: every write to an explicit id on a
     // document-mode stream must stamp a sequence above the bound any
     // earlier write (on any node) recorded for that id — otherwise a node
@@ -641,24 +669,6 @@ async fn handle_bulk_local(
                 // document index (the tombstone covers both cases).
                 outcome = ("updated", 200);
             }
-            // An `_id` means nothing on a log-mode index: every write is
-            // a new document, so accepting one silently doubles the
-            // corpus on a re-index. `delete` and `update` have always
-            // said so; `index` and `create` now say the same (issue #87).
-            BulkAction::Index | BulkAction::Create if item.explicit_id && !document_mode => {
-                results.push(ItemResult {
-                    position,
-                    body: item_err(
-                        action,
-                        &item.stream,
-                        Some(&item.doc_id),
-                        400,
-                        "illegal_argument_exception",
-                        &log_mode_reason(action, &item.stream),
-                    ),
-                });
-                continue;
-            }
             BulkAction::Index => {}
             BulkAction::Create if document_mode && item.explicit_id => {
                 match current_of(&item.stream, &item.doc_id) {
@@ -691,20 +701,6 @@ async fn handle_bulk_local(
             }
             BulkAction::Create => {}
             BulkAction::Update => {
-                if !document_mode {
-                    results.push(ItemResult {
-                        position,
-                        body: item_err(
-                            action,
-                            &item.stream,
-                            Some(&item.doc_id),
-                            400,
-                            "illegal_argument_exception",
-                            &log_mode_reason(action, &item.stream),
-                        ),
-                    });
-                    continue;
-                }
                 let current = match current_of(&item.stream, &item.doc_id) {
                     Ok(current) => current,
                     Err(body) => {
@@ -847,15 +843,16 @@ async fn handle_bulk_local(
                         ),
                     });
                 }
+                // Every delete target was promoted above.
                 _ => results.push(ItemResult {
                     position: plan.position,
                     body: item_err(
                         action,
                         &plan.item.stream,
                         Some(&plan.item.doc_id),
-                        400,
-                        "illegal_argument_exception",
-                        &log_mode_reason(action, &plan.item.stream),
+                        500,
+                        "internal_error",
+                        "delete target is not a document-mode index",
                     ),
                 }),
             },
@@ -931,7 +928,7 @@ async fn handle_bulk_local(
     // Enqueue each routed copy; an item succeeds if at least one route
     // was accepted. Saturated routes get confirmed so the WAL drains.
     let mut position_iter = positions.into_iter();
-    // Document-mode streams that received a write, for ?refresh.
+    // Streams that received a write, for ?refresh.
     let mut to_refresh: Vec<String> = Vec::new();
     // Replacement tombstones for accepted copies, written below.
     let mut replacement_tombstones: Vec<NewTombstone> = Vec::new();
@@ -957,18 +954,18 @@ async fn handle_bulk_local(
                 Ok(()) => {
                     accepted += 1;
                     if let Some(info) = infos.get(stream)
-                        && info.mode == StreamMode::Document
+                        && replaces(plan, stream)
                     {
-                        if replaces(plan, stream) {
-                            replacement_tombstones.push(NewTombstone {
-                                stream_id: info.id,
-                                doc_id: doc_id.clone(),
-                                before_seq: plan.seq,
-                            });
-                        }
-                        if refresh && !to_refresh.contains(stream) {
-                            to_refresh.push(stream.clone());
-                        }
+                        replacement_tombstones.push(NewTombstone {
+                            stream_id: info.id,
+                            doc_id: doc_id.clone(),
+                            before_seq: plan.seq,
+                        });
+                    }
+                    // Every written stream, log mode included (D1a): a
+                    // client that writes then searches must see its write.
+                    if refresh && !to_refresh.contains(stream) {
+                        to_refresh.push(stream.clone());
                     }
                 }
                 Err(IngestError::Saturated) => {

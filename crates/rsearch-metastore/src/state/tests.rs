@@ -130,6 +130,21 @@ fn stream_mode_is_fixed_once_data_exists() {
 }
 
 #[test]
+fn log_stream_promotes_to_document_with_data() {
+    let f = fixture();
+    let s = f.stream("logs");
+    f.split(1, s, "s1", 0, 10, true);
+    let r = f.run(2, Command::PromoteStreamToDocument { name: "logs".into() });
+    assert!(matches!(r, Reply::Bool(true)), "a log stream with splits promotes");
+    let got = f.store.read(|t| read::get_stream(t, "logs")).unwrap().unwrap();
+    assert_eq!(got.mode, "document");
+    let again = f.run(3, Command::PromoteStreamToDocument { name: "logs".into() });
+    assert!(matches!(again, Reply::Bool(false)), "promotion is idempotent");
+    let missing = f.run(4, Command::PromoteStreamToDocument { name: "nope".into() });
+    assert_eq!(err(missing), ApplyError::StreamNotFound("nope".into()));
+}
+
+#[test]
 fn split_lifecycle_and_query_pruning() {
     let f = fixture();
     let s = f.stream("logs");

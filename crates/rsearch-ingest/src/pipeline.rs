@@ -134,6 +134,9 @@ pub struct PipelineConfig {
 enum WorkerMsg {
     Doc(WorkItem),
     Flush(tokio::sync::oneshot::Sender<()>),
+    /// The stream was promoted to document mode: age the current batch
+    /// (and later ones) by `document_max_batch_secs`.
+    Promoted,
 }
 
 struct WorkItem {
@@ -429,6 +432,40 @@ impl IngestPipeline {
         }
     }
 
+    /// Promote a log-mode stream to document mode (the first `_id` write
+    /// into it, Phase 16.0): one Raft command, then this node's cached
+    /// info is dropped and its worker switches to the document batch
+    /// age. Returns the stream's fresh info, whose read also pushes the
+    /// sequence clock past the stream's published sequences. Peers pick
+    /// the mode up within their stream-cache TTLs, and their workers at
+    /// their next flush.
+    pub async fn promote_stream(&self, name: &str) -> IngestResult<StreamInfo> {
+        self.inner.metastore.promote_stream_to_document(name).await?;
+        self.forget_stream(name);
+        let tx = self.inner.workers.read().unwrap().get(name).cloned();
+        if let Some(tx) = tx {
+            // Best effort: a retired worker rebinds from the metastore.
+            let _ = tx.send(WorkerMsg::Promoted).await;
+        }
+        // Read through the barrier: this node's replica may not have
+        // applied the promotion yet, and caching the old mode would hide
+        // it for a whole TTL.
+        let record = self.inner.metastore.get_stream_fresh(name).await?;
+        let info = StreamInfo {
+            id: record.id,
+            mode: record.mode(),
+        };
+        if let Some(max) = self.inner.metastore.stream_max_seq(info.id).await? {
+            self.inner.seq.observe(max);
+        }
+        self.inner
+            .stream_info
+            .write()
+            .unwrap()
+            .insert(name.to_string(), (info, std::time::Instant::now()));
+        Ok(info)
+    }
+
     /// Drop a cached [`StreamInfo`] (after this node changed the stream's
     /// mode) so the next write re-reads it.
     pub fn forget_stream(&self, name: &str) {
@@ -710,6 +747,15 @@ async fn stream_worker(
                     buffer.push(item);
                     buffer.len() >= max_docs
                 }
+                Some(WorkerMsg::Promoted) => {
+                    if !target.document_mode {
+                        target.document_mode = true;
+                        if !buffer.is_empty() {
+                            deadline = deadline.min(tokio::time::Instant::now() + batch_age(true));
+                        }
+                    }
+                    false
+                }
                 Some(WorkerMsg::Flush(done)) => {
                     if buffer.is_empty() {
                         // Nothing to cut: the waiter is satisfied now.
@@ -742,6 +788,7 @@ async fn stream_worker(
                         match msg {
                             WorkerMsg::Doc(item) => buffer.push(item),
                             WorkerMsg::Flush(done) => waiters.push(done),
+                            WorkerMsg::Promoted => {}
                         }
                     }
                     if !buffer.is_empty() {
@@ -792,6 +839,10 @@ async fn resolve_target(inner: &Arc<PipelineInner>, target: &mut WorkerStream) -
                     "stream re-created; worker rebound"
                 );
                 target.id = record.id;
+                target.document_mode = record.is_document_mode();
+                inner.stream_info.write().unwrap().remove(&target.name);
+            } else if record.is_document_mode() != target.document_mode {
+                // Promoted (first `_id` write) on another node.
                 target.document_mode = record.is_document_mode();
                 inner.stream_info.write().unwrap().remove(&target.name);
             }

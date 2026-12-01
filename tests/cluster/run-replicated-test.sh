@@ -134,6 +134,28 @@ C=$(count_docs 9313 rdocs)
 [ "$C" = "2" ] || fail "node-3 sees $C/2 rdocs right after _refresh"
 say "PASS: _refresh reached both ingest buffers"
 
+# ---------- first _id write promotes a log index cluster-wide (16.0) ----------
+say "TEST: a log index promoted on one node serves document semantics on all"
+J='Content-Type: application/json'
+printf '{"index":{}}\n{"v":1}\n{"index":{}}\n{"v":2}\n' \
+  | curl -s -XPOST "http://127.0.0.1:9311/rpromo/_bulk?refresh=wait_for" -H 'Content-Type: application/x-ndjson' --data-binary @- \
+  | jq -e '.errors == false' >/dev/null || fail "log bulk into rpromo"
+# node-3 caches the stream as a log index before the promotion.
+C=$(count_docs 9313 rpromo)
+[ "$C" = "2" ] || fail "node-3 sees $C/2 rpromo log docs"
+curl -s -o /dev/null -w '%{http_code}' -XPUT "http://127.0.0.1:9312/rpromo/_doc/k?refresh=wait_for" -H "$J" -d '{"v":3}' \
+  | grep -q 200 || fail "PUT _doc/k via node-2"
+[ "$(curl -s "http://127.0.0.1:9313/rpromo/_settings" | jq -r '.rpromo.settings.index.mode')" = document ] \
+  || fail "node-3 reports the promoted mode"
+LID=$(curl -s "http://127.0.0.1:9313/rpromo/_search" -H "$J" -d '{"query":{"term":{"v":1}}}' | jq -r '.hits.hits[0]._id')
+curl -s -o /dev/null -w '%{http_code}' -XDELETE "http://127.0.0.1:9311/rpromo/_doc/$LID?refresh=wait_for" \
+  | grep -q 200 || fail "delete a pre-promotion log doc via node-1"
+# node-3 applies the tombstone once its 10s stream cache sees the mode.
+for _ in $(seq 1 30); do [ "$(count_docs 9313 rpromo)" = 2 ] && break; pause 0.5; done
+C=$(count_docs 9313 rpromo)
+[ "$C" = "2" ] || fail "node-3 sees $C/2 rpromo docs after the delete"
+say "PASS: promotion and delete visible cluster-wide"
+
 # ---------- holder death ----------
 say "TEST: killing node-1; survivors keep answering"
 kill -9 "${PIDS[node-1]}"; unset 'PIDS[node-1]'
