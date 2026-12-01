@@ -593,3 +593,45 @@ Approved 2026-11-30. Decisions (2026-11-30): **D1 = (a)**, **D2 = (b)**.
       `_core/template`) that only fail on this.
 - [ ] 16.14 Rerun the spec runner, then OpenSearch Benchmark, then the YAML
       REST tests (conformance steps 2 and 3).
+
+## Phase 17 — v1.0.0 benchmarks: OpenSearch Benchmark + bench.sh (2026-12-01)
+
+Decisions (2026-12-01): OpenSearch 3.8 as the comparison target (2 GB heap,
+port 9201, never the live `:9210`); implement only endpoints that block OSB
+(pull forward from 16.10–16.12), exclude other failing ops via
+`--exclude-tasks` and list them; workloads `http_logs` (full) + `big5`
+(smallest corpus, disk permitting). OSB runs from its Docker image.
+
+- [x] 17.1 (B1) OSB `--test-mode` dry run of `http_logs` and `big5` against
+      both systems; gap list (blocks OSB / per-query failures) → checkpoint.
+      Done 2026-12-01 with OSB 2.5.0 (Docker) vs OpenSearch 3.8.0.
+      `http_logs` corpus is withdrawn upstream (license review) → `big5`
+      (corpus_size 60) is the workload. OpenSearch: 0% errors. rSearch gaps:
+      - Blocks OSB: `GET /` lacks `build_hash`/`build_date`/`build_snapshot`/
+        `distribution`; no `GET /_nodes` (info); `type: object` + nested
+        `properties` mappings rejected (create-index fails).
+      - Silent wrong results: explicitly mapped dotted field (`process.name`)
+        does not match nested JSON docs (`{"process":{"name":..}}`) → 0 hits
+        (dynamic mapping works).
+      - Admin (non-fatal): `_cluster/health/{index}`, `_forcemerge`,
+        `_stats` (index + `_all`), `_nodes/stats`, `_cat/indices/{index}`.
+      - Queries (10/39 ops fail): `search_after` with a date string for a
+        date sort; composite `terms` source without `size`; `calendar_interval`
+        hour/minute in `date_histogram` (500 from tantivy) and `day` in
+        composite; `auto_date_histogram`.
+      - Minor: sort values carry an extra internal tiebreaker
+        (`[ts, id]` vs `[ts]`); time-pruned search (0 splits) omits
+        `aggregations` and reports `_shards.total: 0`; `terms` on a `text`
+        field → 500 internal_error (OS: 400 illegal_argument).
+      Tooling (scratchpad, not committed): logging/stubbing proxy on :9202,
+      query replay diff (11/35 unique queries match before fixes).
+- [ ] 17.2 (B2) Fix approved OSB blockers as separate PRs (likely
+      `_forcemerge`, `_nodes/stats`, `_stats`, `_tasks`)
+- [ ] 17.3 (B3) `bench.sh`: pin OS image, results to
+      `bench-results/<date>-<sha>/`, `_refresh` instead of fixed sleep,
+      3 runs → median, concurrent query mode, RSS/CPU sampler usable during
+      OSB runs
+- [ ] 17.4 (B4) Full runs: OSB `http_logs`, `big5`, `compare`; bench.sh
+      5k/10k eps; RSS/CPU during OSB ingest
+- [ ] 17.5 (B5) BENCHMARKS.md "v1.0.0" section (July numbers kept as
+      history), README note
