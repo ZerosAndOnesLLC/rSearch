@@ -4,6 +4,35 @@
 (~5–10× memory, ~2–3× CPU) on every ingest metric; query latencies are
 single-digit-ms p50 on both systems with mixed wins.
 
+## Running the benchmarks
+
+`scripts/bench.sh [rate ...]` (default rates `5000 10000`) runs both
+systems back to back on the same synthetic stream: rSearch from a fresh
+release build, OpenSearch from a pinned image
+(`opensearchproject/opensearch:3.8.0`, 2 GB heap, port 9201). Per system
+it measures idle RSS/CPU, ingest RSS/CPU at each rate, query latency
+after `_refresh` (no fixed sleep), sequential and concurrent
+(`QUERY_CONCURRENCY`, default `1 8`), and reports the median of `RUNS`
+(default 3) repetitions; plus disk. Results go to
+`bench-results/<date>-<sha>/` (git-ignored): `summary.md`,
+`summary.json`, `meta.json` (host, image, knobs), raw per-step JSON,
+sampler time series (`*.csv`) and the rSearch log. Knobs are environment
+variables documented at the top of the script (`SYSTEMS`, `DURATION`,
+`RUNS`, `QUERY_ITERS`, `OS_IMAGE`, `RS_PORT`/`OS_PORT`, `OUT`).
+
+`scripts/bench-sample.sh` is the RSS/CPU sampler on its own, for
+external load such as OpenSearch Benchmark:
+
+```bash
+scripts/bench-sample.sh --pid "$(pgrep -x rsearch)" --csv rs.csv > rs.summary &
+S=$!
+# ... run OSB ...
+kill $S; wait $S; cat rs.summary   # peak_rss_mb=… avg_rss_mb=… avg_cpu_pct=…
+```
+
+`--container NAME` samples a Docker container instead (via
+`docker stats`, ~1–2 s resolution). CPU is percent of one core.
+
 ## Post-review re-run (after phase 11 fixes)
 
 Numbers below are from after the review-remediation pass (concurrent

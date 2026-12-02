@@ -5,3 +5,4 @@
 /data
 /bench-data
 compose-syslog-input.yml
+/bench-results

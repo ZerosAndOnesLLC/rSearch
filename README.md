@@ -61,7 +61,8 @@ function): S3 Content-MD5 integrity headers (aws-smithy-checksums).
 
 v1 core complete. See `working-plan.md` for the phase breakdown and
 `BENCHMARKS.md` for the rSearch-vs-OpenSearch gate results (~9× less
-memory, ~5× less CPU at 5k events/s, query-latency parity).
+memory, ~5× less CPU at 5k events/s, query-latency parity). Re-run them
+with `scripts/bench.sh`; results land in `bench-results/<date>-<sha>/`.
 
 ## Architecture (short version)
 
@@ -681,6 +682,7 @@ scrape_configs:
 | `rsearch-metastore` | Embedded Raft (openraft + redb) metastore: streams, splits, placement, auth, leadership |
 | `rsearch-ingest` | `_bulk`/syslog/GELF parsing, WAL, indexer pipeline |
 | `rsearch-search` | Query-DSL subset executed over published splits |
+| `rsearch-bench` | Benchmark load generator (`_bulk` ingest at a rate, query latency/throughput); driven by `scripts/bench.sh` |
 
 Release procedure (versioning, publish order) is in `RELEASING.md`.
 

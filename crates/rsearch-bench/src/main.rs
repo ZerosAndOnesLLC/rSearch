@@ -53,6 +53,15 @@ enum Command {
         /// dynamic-mapping compatibility when no explicit mapping is set).
         #[arg(long, default_value_t = false)]
         keyword_suffix: bool,
+        /// Repeat the whole query set this many times and report the
+        /// median of each percentile across runs (per-run values kept).
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        /// Concurrent clients per query case. `iterations` is the total
+        /// request count per case, shared by all clients; `qps` reports
+        /// the achieved throughput.
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
     },
 }
 
@@ -72,7 +81,19 @@ async fn main() -> anyhow::Result<()> {
             index,
             iterations,
             keyword_suffix,
-        } => query(endpoint, index, iterations, keyword_suffix).await,
+            runs,
+            concurrency,
+        } => {
+            let opts = QueryOpts {
+                endpoint,
+                index,
+                iterations,
+                keyword_suffix,
+                runs,
+                concurrency,
+            };
+            query(opts).await
+        }
     }
 }
 
@@ -170,20 +191,36 @@ async fn ingest(
     Ok(())
 }
 
-async fn query(
+struct QueryOpts {
     endpoint: String,
     index: String,
     iterations: usize,
     keyword_suffix: bool,
-) -> anyhow::Result<()> {
-    let client = HttpClient::new();
-    let url = format!("{endpoint}/{index}/_search");
-    let service_field = if keyword_suffix { "service.keyword" } else { "service" };
+    runs: usize,
+    concurrency: usize,
+}
+
+/// One case's measurements from one run.
+struct CaseRun {
+    hits_total: i64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    qps: f64,
+}
+
+async fn query(opts: QueryOpts) -> anyhow::Result<()> {
+    anyhow::ensure!(opts.iterations > 0, "--iterations must be > 0");
+    anyhow::ensure!(opts.runs > 0, "--runs must be > 0");
+    anyhow::ensure!(opts.concurrency > 0, "--concurrency must be > 0");
+    let client = Arc::new(HttpClient::new());
+    let url = Arc::new(format!("{}/{}/_search", opts.endpoint, opts.index));
+    let service_field = if opts.keyword_suffix { "service.keyword" } else { "service" };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as i64;
 
-    let cases = vec![
+    let cases = [
         (
             "needle",
             json!({
@@ -214,44 +251,109 @@ async fn query(
         ),
     ];
 
-    let mut results = serde_json::Map::new();
-    for (name, body) in cases {
-        let body_str = body.to_string();
-        let mut latencies_us: Vec<u64> = Vec::with_capacity(iterations);
-        let mut hits_total = 0i64;
-        for i in 0..iterations {
-            let started = Instant::now();
-            let (status, response) = client
-                .post(&url, body_str.clone(), "application/json")
-                .await
-                .with_context(|| format!("query '{name}' failed"))?;
-            anyhow::ensure!(status == 200, "query '{name}' returned {status}: {response}");
-            latencies_us.push(started.elapsed().as_micros() as u64);
-            if i == 0 {
-                hits_total = serde_json::from_str::<serde_json::Value>(&response)
-                    .ok()
-                    .and_then(|v| v["hits"]["total"]["value"].as_i64())
-                    .unwrap_or(-1);
-            }
+    // runs[case] = one CaseRun per run, in run order.
+    let mut per_case: Vec<Vec<CaseRun>> = cases.iter().map(|_| Vec::new()).collect();
+    for _ in 0..opts.runs {
+        for (slot, (name, body)) in cases.iter().enumerate() {
+            let run = run_case(&client, &url, name, Arc::new(body.to_string()), &opts).await?;
+            per_case[slot].push(run);
         }
-        latencies_us.sort_unstable();
-        let pct = |p: f64| {
-            let idx = ((latencies_us.len() as f64 * p) as usize).min(latencies_us.len() - 1);
-            latencies_us[idx]
+    }
+
+    let mut results = serde_json::Map::new();
+    for ((name, _), runs) in cases.iter().zip(per_case) {
+        let median = |f: fn(&CaseRun) -> f64| {
+            let mut values: Vec<f64> = runs.iter().map(f).collect();
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
         };
+        let per_run: Vec<_> = runs
+            .iter()
+            .map(|r| json!({"p50_ms": r.p50_ms, "p95_ms": r.p95_ms, "p99_ms": r.p99_ms, "qps": r.qps}))
+            .collect();
         results.insert(
             name.to_string(),
             json!({
-                "hits_total": hits_total,
-                "p50_ms": pct(0.50) as f64 / 1000.0,
-                "p95_ms": pct(0.95) as f64 / 1000.0,
-                "p99_ms": pct(0.99) as f64 / 1000.0,
+                "hits_total": runs[0].hits_total,
+                "p50_ms": median(|r| r.p50_ms),
+                "p95_ms": median(|r| r.p95_ms),
+                "p99_ms": median(|r| r.p99_ms),
+                "qps": median(|r| r.qps),
+                "runs": per_run,
             }),
         );
     }
     println!(
         "{}",
-        json!({"mode": "query", "iterations": iterations, "results": results})
+        json!({
+            "mode": "query",
+            "iterations": opts.iterations,
+            "runs": opts.runs,
+            "concurrency": opts.concurrency,
+            "results": results,
+        })
     );
     Ok(())
+}
+
+/// Issue `iterations` requests for one case from `concurrency` clients
+/// sharing a request counter; latencies are per request.
+async fn run_case(
+    client: &Arc<HttpClient>,
+    url: &Arc<String>,
+    name: &'static str,
+    body: Arc<String>,
+    opts: &QueryOpts,
+) -> anyhow::Result<CaseRun> {
+    let issued = Arc::new(AtomicU64::new(0));
+    let total = opts.iterations as u64;
+    let started = Instant::now();
+    let mut workers = Vec::with_capacity(opts.concurrency);
+    for _ in 0..opts.concurrency {
+        let (client, url, body, issued) = (client.clone(), url.clone(), body.clone(), issued.clone());
+        workers.push(tokio::spawn(async move {
+            let mut latencies_us = Vec::new();
+            let mut hits_total = None;
+            while issued.fetch_add(1, Ordering::Relaxed) < total {
+                let sent = Instant::now();
+                let (status, response) = client
+                    .post(&url, body.as_str().to_owned(), "application/json")
+                    .await
+                    .with_context(|| format!("query '{name}' failed"))?;
+                anyhow::ensure!(status == 200, "query '{name}' returned {status}: {response}");
+                latencies_us.push(sent.elapsed().as_micros() as u64);
+                if hits_total.is_none() {
+                    hits_total = Some(
+                        serde_json::from_str::<serde_json::Value>(&response)
+                            .ok()
+                            .and_then(|v| v["hits"]["total"]["value"].as_i64())
+                            .unwrap_or(-1),
+                    );
+                }
+            }
+            Ok::<_, anyhow::Error>((latencies_us, hits_total))
+        }));
+    }
+    let mut latencies_us = Vec::with_capacity(opts.iterations);
+    let mut hits_total = -1;
+    for worker in workers {
+        let (lat, hits) = worker.await.context("query worker panicked")??;
+        latencies_us.extend(lat);
+        if let Some(h) = hits {
+            hits_total = h;
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
+    latencies_us.sort_unstable();
+    let pct = |p: f64| {
+        let idx = ((latencies_us.len() as f64 * p) as usize).min(latencies_us.len() - 1);
+        latencies_us[idx] as f64 / 1000.0
+    };
+    Ok(CaseRun {
+        hits_total,
+        p50_ms: pct(0.50),
+        p95_ms: pct(0.95),
+        p99_ms: pct(0.99),
+        qps: (latencies_us.len() as f64 / wall * 10.0).round() / 10.0,
+    })
 }
