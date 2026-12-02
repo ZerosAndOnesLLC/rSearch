@@ -625,8 +625,21 @@ port 9201, never the live `:9210`); implement only endpoints that block OSB
         field → 500 internal_error (OS: 400 illegal_argument).
       Tooling (scratchpad, not committed): logging/stubbing proxy on :9202,
       query replay diff (11/35 unique queries match before fixes).
-- [ ] 17.2 (B2) Fix approved OSB blockers as separate PRs (likely
-      `_forcemerge`, `_nodes/stats`, `_stats`, `_tasks`)
+- [x] 17.2 (B2) Fix the 17.1 gaps — user chose "fix everything"
+      (2026-12-01). One branch `fix/osb-parity`, one commit per area
+      (stacked PRs avoided): object mappings + nested docs; cluster/admin
+      endpoints (pulls `_forcemerge`, `_stats`, `_nodes`, index health,
+      `_cat/indices/{index}` forward from 16.10–16.12); aggregations
+      (calendar intervals, auto_date_histogram, composite, date-metric
+      units, shapes); search_after date strings, `regexp`,
+      `match_only_text`. Parity test `tests/cluster/run-osb-parity-test.sh`.
+      Result: OSB big5 test mode on workloads branch 3 (pass
+      `--workload-revision=origin/3`: rSearch reports ES 7.17, which
+      selects the ES-7 branch) runs 49/49 ops with 0% errors; all 46
+      unique queries match OS 3.8 on status, totals and aggregations.
+      Open: #10 (`sort` carries the `_seq` tiebreak — needs a decision,
+      deliberate since #52); remaining order differences are by design
+      (newest-first for unsorted/scored queries, timestamp tie-break).
 - [ ] 17.3 (B3) `bench.sh`: pin OS image, results to
       `bench-results/<date>-<sha>/`, `_refresh` instead of fixed sleep,
       3 runs → median, concurrent query mode, RSS/CPU sampler usable during

@@ -301,26 +301,35 @@ and IMDS are never touched.
 | Ingest | `POST/PUT /_bulk`, `POST/PUT /{index}/_bulk` (`index`, `create`, `update`, `delete` — an `_id` write promotes a log index to document mode; `?refresh=true\|wait_for` on every index) |
 | Documents | `PUT/POST/GET/HEAD/DELETE /{index}/_doc/{id}`, `POST /{index}/_doc`, `PUT/POST /{index}/_create/{id}`, `POST /{index}/_update/{id}`, `GET /{index}/_source/{id}`, `POST /{index}/_delete_by_query` (document-mode indices) |
 | Search | `POST/GET /_search` and `/{index}/_search` — the index is a name, comma list, globs, `_all`, or `-pattern` exclusions, searched as one (merged sort, totals and aggregations; a missing named index is a 404 unless `ignore_unavailable=true`, an index the sort field is unmapped in is reported as a shard failure) — (`?scroll=` opens a scroll), `POST/GET /_search/scroll[/{id}]`, `DELETE /_search/scroll[/{id}\|/_all]`, `GET/POST /_count` and `/{index}/_count` (same index expressions; `?q=` or a `query` body), `POST/GET /_msearch`, `POST/GET /{index}/_msearch` (default index for header lines without one) |
-| Index admin | `PUT /{index}` (settings + mapping), `PUT /{index}/_mapping` (add fields), `GET /_mapping` and `GET /{index}/_mapping` (declared + dynamic fields; name, list, glob, or `_all`), `DELETE /{index}` (name, list, or glob; `_all` and `*` refused), `GET/HEAD /{index}`, `POST/GET /{index}/_refresh` and `/_refresh` (name, list, glob, or `_all`), `GET /_cat/indices` |
+| Index admin | `PUT /{index}` (settings + mapping), `PUT /{index}/_mapping` (add fields), `GET /_mapping` and `GET /{index}/_mapping` (declared + dynamic fields; name, list, glob, or `_all`), `DELETE /{index}` (name, list, or glob; `_all` and `*` refused), `GET/HEAD /{index}`, `POST/GET /{index}/_refresh` and `/_refresh` (name, list, glob, or `_all`), `GET /_cat/indices[/{index}]` (`?format`, `?v`, `?h=`; JSON when neither `format` nor `v` is given), `GET /_stats[/{metric}]` and `/{index}/_stats[/{metric}]` (docs, store, splits as segments, `merges.current`; `level=shards`), `POST /_forcemerge` and `/{index}/_forcemerge` (asks the control loop for a merge pass now — rSearch merges continuously by policy, so this does not force a segment count) |
 | Index settings & lifecycle | `GET /_settings[/{name}]`, `GET /{index}/_settings[/{name}]` and `/_setting/{name}` (`flat_settings`, `include_defaults`, name globs), `PUT /_settings` and `PUT /{index}/_settings`, `PUT /{index}/_block/{block}`, `POST /{index}/_close` and `/_open`, `GET /_resolve/index/{name}` (`expand_wildcards`), `POST /{alias}/_rollover[/{new_index}]` (`conditions`: `max_age`, `max_docs`, `max_size`; `dry_run`; body `settings`/`mappings`/`aliases`). Dynamic settings: `number_of_replicas` and `auto_expand_replicas` (stored and reported; rSearch has no shard replicas), `refresh_interval` (the index's batch age: a duration, never below 1s, or `-1` for no time-based cut), `blocks.{read,write,read_only,read_only_allow_delete,metadata}` (enforced with OpenSearch's `cluster_block_exception`s), `retention_hours`. Static settings (`number_of_shards`, `mode`, `analysis`) are refused with OpenSearch's non-dynamic error and any other setting as unsupported, rather than stored and ignored. A closed index refuses reads and writes with `index_closed_exception` (`ignore_unavailable` skips it), wildcards skip it, and its metadata stays readable. Rollover moves the alias's write role atomically (an explicit write index keeps the alias as `is_write_index: false`; an alias's only index loses it); conditions are measured on published splits. Other nodes see a settings, block or close change within their 5-second index cache. |
 | Aliases | `PUT/POST /{index}/_alias(es)/{name}` and `/{index}/_alias(es)` (name in body), `PUT/POST /_alias(es)/{name}` and `PUT /_alias` (index in body), `DELETE /{index}/_alias(es)/{name}` (list, globs, `_all`), `POST /_aliases` (`add`/`remove`/`remove_index`, applied atomically), `GET/HEAD /_alias[/{name}]`, `GET /_aliases`, `GET/HEAD /{index}/_alias[/{name}]`, `aliases` in `PUT /{index}`, `GET /_cat/aliases[/{name}]` (text, `?v`, `?h=`, `?format=json`). An alias resolves wherever an index name does: search, count, msearch and scroll search its indices (each alias `filter` narrows its own index; an index also named directly is unfiltered), writes (`_bulk` items, `_doc`, `_create`, `_update`, deletes) land in its write index (`is_write_index`, or its only index), single-document reads need a one-index alias, and `GET/HEAD /{index}`, `_settings`, `_mapping` and `_refresh` expand it. `routing` is stored and reported but has no effect (no shards). An alias cannot share an index's name, deleting an index removes its aliases, and `DELETE /{alias}` is refused. |
 | Templates | `PUT/POST/GET/HEAD/DELETE /_index_template[/{name}]` (composable: `index_patterns`, `template.settings/mappings/aliases`, `composed_of`, `priority`, `version`, `_meta`, `data_stream`; `?create=true`), `/_component_template[/{name}]`, legacy `/_template[/{name}]` (`order`), `POST /_index_template/_simulate[/{name}]` and `/_simulate_index/{index}`, `GET /_cat/templates[/{name}]`. Every index creation — `PUT /{index}` and the implicit creation by a write to a missing index (`_bulk`, `_doc`, routing targets, inputs) — starts from the matching templates: the highest-priority composable template (its components in order, then its own block), else every matching legacy template by ascending `order`; a `PUT /{index}` body is laid over that. Mappings merge field by field and are validated with rSearch's mapping rules when a template is stored; template aliases are added atomically with the index (a second write index fails the creation, as in OpenSearch); `settings.index.mode` picks the rSearch index mode, and the dynamic settings above (`refresh_interval`, blocks, replica counts) are stored with the index. Other template settings are normalized and reported (`_simulate`) but not applied. Names and patterns follow OpenSearch's rules; same-priority composable templates with overlapping patterns, missing components and deleting a component in use are refused. |
-| Cluster | `GET /`, `GET /_cluster/health`, `GET /_cat/nodes` |
+| Cluster | `GET /` (ES 7.17 identity plus `build_hash`/`build_date` of the rSearch commit), `GET /_cluster/health` and `/_cluster/health/{index}` (`wait_for_status`, `wait_for_nodes`, `timeout`: waits for the index to exist and the status, 408 with `timed_out` on expiry), `GET /_nodes[/{node_id\|metric}[/stats[/{metric}]]]` (live nodes, OpenSearch role names; stats carry timestamps and an empty `jvm` block), `GET /_cat/nodes` |
 | Streams | `PUT /_rsearch/streams/{name}/retention`, routing rules under `/_rsearch/routing_rules` |
 | Alerts | `PUT/GET/DELETE /_rsearch/alerts[/{name}]` (scheduled query → webhook) |
 | Auth | `POST /_rsearch/login`, users/api_keys under `/_rsearch/` |
 | Observability | `GET /metrics` (Prometheus; `PUT/HEAD/DELETE /metrics` still manage an index named `metrics`), `GET /_rsearch/stats` (JSON) |
 
 Query DSL subset: `match_all`, `bool`, `term`, `terms`, `ids`, `range`,
-`prefix`, `wildcard`, `exists`, `match`, `match_phrase`, `query_string`, `simple_query_string`
+`prefix`, `wildcard`, `regexp` (Lucene syntax: `@`, `#`, `"…"`, `<n-m>`, `flags`, `case_insensitive`), `exists`, `match`, `match_phrase`, `query_string`, `simple_query_string`
 (the same lenient parser — a typo never 400s; `fields` with `^boost`,
 `default_field`, and `default_operator` are honored — OR by default as in
 Elasticsearch/OpenSearch, `"and"` to require every term; `flags` is
 accepted and ignored; bare terms search the mapped text fields, unmapped
 fields by `name:term` or via `fields`). Aggregations pass
 through Tantivy's ES-compatible module (terms, date_histogram, stats,
-percentiles, cardinality, …); a `filter` aggregation takes any query of
-the DSL subset above. An unknown endpoint answers OpenSearch's 400 (`no
+percentiles, cardinality, composite, multi_terms, …) with OpenSearch's
+shapes on top: `date_histogram` takes `calendar_interval` (second to day
+exact in UTC, `week` Monday-aligned, month/quarter/year merged from days
+— the latter without sub-aggregations), `auto_date_histogram` chooses its
+interval the way OpenSearch does (a min/max pre-pass per parent bucket;
+month/year intervals without sub-aggregations), `composite` defaults
+`size` to 10 and pages with plain `after_key` values, date metrics report
+epoch millis with `*_as_string`, and a search pruned to no splits still
+answers every aggregation. Time zones are not applied (UTC). An
+aggregation on a mapped `text` field is OpenSearch's 400. A `filter`
+aggregation takes any query of the DSL subset above. An unknown endpoint answers OpenSearch's 400 (`no
 handler found for uri`), and a wrong method its 405 with the allowed
 methods.
 
@@ -348,7 +357,12 @@ nested as deep as you like, on any parent type), **`normalizer`** on a
 `keyword` (defined in `settings.analysis.normalizer`, filters
 `lowercase`, `uppercase`, `asciifolding` and `trim`, applied to the
 indexed value *and* to the input of every term-level query),
-**`ignore_above`**, and **`ignore_malformed`**. A sub-field declared
+**`ignore_above`**, and **`ignore_malformed`**. **Object mappings**
+(`"type": "object"` and nested `properties`) declare dotted leaf fields,
+reached by nested JSON documents and by dotted keys alike, and
+`_mapping` reports them nested, as in OpenSearch (`dynamic` and
+`enabled` only at their defaults; `nested` is not supported).
+`match_only_text` is indexed as `text`. A sub-field declared
 later through `PUT /{index}/_mapping` is indexed in the splits written
 after it, the way a field added to an OpenSearch index applies to new
 documents.
