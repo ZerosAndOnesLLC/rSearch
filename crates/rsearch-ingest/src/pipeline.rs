@@ -118,9 +118,12 @@ pub struct PipelineConfig {
     pub max_batch_secs: u64,
     /// The same bound for document-mode streams.
     pub document_max_batch_secs: u64,
-    /// Per-stream bounded queue depth in documents; a full queue
-    /// rejects with [`IngestError::Saturated`].
+    /// Per-stream bounded queue depth in documents.
     pub queue_capacity: usize,
+    /// How long [`IngestPipeline::enqueue`] waits for room in a full
+    /// queue before failing with [`IngestError::Saturated`]. Zero rejects
+    /// at once.
+    pub queue_wait: Duration,
     /// Local scratch directory splits are built in before upload.
     pub work_dir: PathBuf,
     /// Indexer memory budget in bytes for each split build.
@@ -355,7 +358,12 @@ impl IngestPipeline {
         let mut dropped = 0;
         for (item, pos) in items.into_iter().zip(positions) {
             let identity = DocIdentity::new(item.id, item.seq);
-            match self.enqueue(&item.stream, item.doc, identity, pos).await {
+            // No waiting: a datagram input has no way to slow its sender,
+            // and a stalled receive loop only moves the drops to the kernel.
+            match self
+                .enqueue_within(&item.stream, item.doc, identity, pos, Duration::ZERO)
+                .await
+            {
                 Ok(()) => accepted += 1,
                 Err(_) => {
                     self.inner.wal.confirm(&[pos]);
@@ -529,9 +537,9 @@ impl IngestPipeline {
 
     /// Enqueue a WAL-durable document for indexing. `source` is the exact
     /// document bytes — stored as `_source` and re-parsed by the indexer.
-    /// Fails with [`IngestError::Saturated`] when the stream's queue is
-    /// full — the caller reports a per-item 429 and confirms the WAL
-    /// position.
+    /// A full queue is waited on for up to the configured `queue_wait`;
+    /// past that it fails with [`IngestError::Saturated`] — the caller
+    /// reports a per-item 429 and confirms the WAL position.
     pub async fn enqueue(
         &self,
         stream: &str,
@@ -539,34 +547,53 @@ impl IngestPipeline {
         identity: DocIdentity,
         pos: WalPos,
     ) -> IngestResult<()> {
+        let wait = self.inner.config.queue_wait;
+        self.enqueue_within(stream, source, identity, pos, wait).await
+    }
+
+    async fn enqueue_within(
+        &self,
+        stream: &str,
+        source: Arc<str>,
+        identity: DocIdentity,
+        pos: WalPos,
+        wait: Duration,
+    ) -> IngestResult<()> {
         let stream_id = self.stream_info(stream).await?.id;
-        let tx = self.worker_for(stream).await?;
         let size = source.len() as u64;
-        match tx.try_send(WorkerMsg::Doc(WorkItem {
+        let mut msg = WorkerMsg::Doc(WorkItem {
             source,
             identity,
             pos,
             stream_id,
-        })) {
-            Ok(()) => {
-                self.note_enqueued(size);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => Err(IngestError::Saturated),
-            Err(mpsc::error::TrySendError::Closed(item)) => {
-                // The worker idled out between the lookup and the send; its
-                // map entry is already removed, so one retry resolves a
-                // fresh worker.
-                let tx = self.worker_for(stream).await?;
-                match tx.try_send(item) {
-                    Ok(()) => {
-                        self.note_enqueued(size);
-                        Ok(())
-                    }
-                    Err(_) => Err(IngestError::Saturated),
+        });
+        // A closed queue means the worker idled out between the lookup and
+        // the send; its map entry is already removed, so one retry
+        // resolves a fresh worker.
+        for _ in 0..2 {
+            let tx = self.worker_for(stream).await?;
+            msg = match tx.try_send(msg) {
+                Ok(()) => {
+                    self.note_enqueued(size);
+                    return Ok(());
                 }
-            }
+                Err(mpsc::error::TrySendError::Full(msg)) => {
+                    if wait.is_zero() {
+                        return Err(IngestError::Saturated);
+                    }
+                    match tokio::time::timeout(wait, tx.send(msg)).await {
+                        Ok(Ok(())) => {
+                            self.note_enqueued(size);
+                            return Ok(());
+                        }
+                        Ok(Err(mpsc::error::SendError(msg))) => msg,
+                        Err(_) => return Err(IngestError::Saturated),
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(msg)) => msg,
+            };
         }
+        Err(IngestError::Saturated)
     }
 
     fn note_enqueued(&self, size: u64) {
@@ -782,6 +809,7 @@ impl Refresh {
 
 /// The stream a worker flushes into, re-resolved before every flush
 /// attempt (see [`flush`]).
+#[derive(Clone)]
 struct WorkerStream {
     name: String,
     id: i64,
@@ -794,6 +822,22 @@ struct WorkerStream {
 /// How far out a `refresh_interval: -1` batch's deadline sits; size and
 /// refresh requests cut it long before.
 const NEVER: Duration = Duration::from_secs(365 * 86_400);
+
+/// A batch being built and published in the background while its worker
+/// keeps receiving the next one.
+struct InFlight {
+    /// The flush task; hands back the stream binding as it last resolved.
+    handle: tokio::task::JoinHandle<WorkerStream>,
+    /// Refresh waiters answered once this batch is published.
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// What woke a stream worker.
+enum Event {
+    Msg(Option<WorkerMsg>),
+    Deadline,
+    Flushed(Result<WorkerStream, tokio::task::JoinError>),
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_worker(
@@ -808,8 +852,17 @@ async fn stream_worker(
     let max_docs = inner.config.max_batch_docs.max(1);
     let idle_exit = Duration::from_secs(WORKER_IDLE_EXIT_SECS);
     let mut buffer: Vec<WorkItem> = Vec::new();
-    // Refresh waiters, answered after the next flush completes.
+    // Refresh waiters for the buffered batch, answered once it is
+    // published (which also covers any batch in flight before it).
     let mut waiters: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
+    // At most one batch builds in the background: the worker keeps
+    // draining its queue meanwhile (a synchronous build left the queue
+    // unread for seconds — bursts of 429s under OpenSearch Benchmark's
+    // bulk load), and batches still publish in the order they were cut.
+    let mut inflight: Option<InFlight> = None;
+    // A Rebind arrived while a batch was in flight: its refresh setting
+    // is newer than the binding the flush task will hand back.
+    let mut rebound = false;
     let mut deadline = tokio::time::Instant::now() + idle_exit;
     let mapping_json = schema.mapping.to_json();
     let mut target = WorkerStream {
@@ -836,58 +889,79 @@ async fn stream_worker(
     let mut batch_started = tokio::time::Instant::now();
 
     loop {
-        let flush_now = tokio::select! {
-            msg = rx.recv() => match msg {
-                Some(WorkerMsg::Doc(item)) => {
-                    if buffer.is_empty() {
-                        batch_started = tokio::time::Instant::now();
+        let event = tokio::select! {
+            msg = rx.recv() => Event::Msg(msg),
+            _ = tokio::time::sleep_until(deadline) => Event::Deadline,
+            done = async {
+                match inflight.as_mut() {
+                    Some(flight) => (&mut flight.handle).await,
+                    None => std::future::pending().await,
+                }
+            } => Event::Flushed(done),
+        };
+        let flush_now = match event {
+            Event::Flushed(done) => {
+                let flight = inflight.take().expect("a flush completed, so one was in flight");
+                adopt(&mut target, &mut rebound, done, flight.waiters);
+                false
+            }
+            Event::Msg(Some(WorkerMsg::Doc(item))) => {
+                if buffer.is_empty() {
+                    batch_started = tokio::time::Instant::now();
+                    deadline = batch_started + batch_age(&target);
+                }
+                buffer.push(item);
+                buffer.len() >= max_docs
+            }
+            Event::Msg(Some(WorkerMsg::Promoted)) => {
+                if !target.document_mode {
+                    target.document_mode = true;
+                    if !buffer.is_empty() {
                         deadline = batch_started + batch_age(&target);
                     }
-                    buffer.push(item);
-                    buffer.len() >= max_docs
                 }
-                Some(WorkerMsg::Promoted) => {
-                    if !target.document_mode {
-                        target.document_mode = true;
-                        if !buffer.is_empty() {
-                            deadline = batch_started + batch_age(&target);
-                        }
-                    }
+                false
+            }
+            Event::Msg(Some(WorkerMsg::Rebind)) => {
+                // Through the read barrier: the change was just made
+                // and this node's replica may not have applied it.
+                if let Ok(record) = inner.metastore.get_stream_fresh(&target.name).await
+                    && record.id == target.id
+                {
+                    target.refresh = Refresh::of(&record);
+                    rebound = inflight.is_some();
+                }
+                if !buffer.is_empty() {
+                    // May already be past: the batch is cut at once.
+                    deadline = batch_started + batch_age(&target);
+                }
+                false
+            }
+            Event::Msg(Some(WorkerMsg::Flush(done))) => {
+                if !buffer.is_empty() {
+                    waiters.push(done);
+                    true
+                } else if let Some(flight) = inflight.as_mut() {
+                    // Only the batch in flight is unpublished.
+                    flight.waiters.push(done);
+                    false
+                } else {
+                    // Nothing to cut: the waiter is satisfied now.
+                    let _ = done.send(());
                     false
                 }
-                Some(WorkerMsg::Rebind) => {
-                    // Through the read barrier: the change was just made
-                    // and this node's replica may not have applied it.
-                    if let Ok(record) = inner.metastore.get_stream_fresh(&target.name).await
-                        && record.id == target.id
-                    {
-                        target.refresh = Refresh::of(&record);
-                    }
-                    if !buffer.is_empty() {
-                        // May already be past: the batch is cut at once.
-                        deadline = batch_started + batch_age(&target);
-                    }
-                    false
+            }
+            Event::Msg(None) => {
+                // Channel closed: final flush then exit.
+                finish(&mut target, &mut rebound, &mut inflight).await;
+                if !buffer.is_empty() {
+                    start_flush(&inner, &mut target, &mut rebound, &mut buffer, &mut waiters, &mut inflight)
+                        .await;
+                    finish(&mut target, &mut rebound, &mut inflight).await;
                 }
-                Some(WorkerMsg::Flush(done)) => {
-                    if buffer.is_empty() {
-                        // Nothing to cut: the waiter is satisfied now.
-                        let _ = done.send(());
-                        false
-                    } else {
-                        waiters.push(done);
-                        true
-                    }
-                }
-                None => {
-                    // Channel closed: final flush then exit.
-                    if !buffer.is_empty() {
-                        flush(&inner, &mut target, &mut buffer).await;
-                    }
-                    return;
-                }
-            },
-            _ = tokio::time::sleep_until(deadline) => {
+                return;
+            }
+            Event::Deadline => {
                 if buffer.is_empty() {
                     // Idle: retire this worker so per-stream state doesn't
                     // accumulate forever for streams that stopped writing.
@@ -904,8 +978,11 @@ async fn stream_worker(
                             WorkerMsg::Promoted | WorkerMsg::Rebind => {}
                         }
                     }
+                    finish(&mut target, &mut rebound, &mut inflight).await;
                     if !buffer.is_empty() {
-                        flush(&inner, &mut target, &mut buffer).await;
+                        start_flush(&inner, &mut target, &mut rebound, &mut buffer, &mut waiters, &mut inflight)
+                            .await;
+                        finish(&mut target, &mut rebound, &mut inflight).await;
                     }
                     for done in waiters.drain(..) {
                         let _ = done.send(());
@@ -914,15 +991,76 @@ async fn stream_worker(
                     return;
                 }
                 true
-            },
+            }
         };
         if flush_now {
-            flush(&inner, &mut target, &mut buffer).await;
-            for done in waiters.drain(..) {
-                let _ = done.send(());
-            }
+            start_flush(&inner, &mut target, &mut rebound, &mut buffer, &mut waiters, &mut inflight).await;
             deadline = tokio::time::Instant::now() + idle_exit;
         }
+    }
+}
+
+/// Cut the buffered batch and build it in the background. Waits for the
+/// batch already in flight first, so publish order is batch order; that
+/// wait is where a worker that cannot keep up stops draining its queue.
+async fn start_flush(
+    inner: &Arc<PipelineInner>,
+    target: &mut WorkerStream,
+    rebound: &mut bool,
+    buffer: &mut Vec<WorkItem>,
+    waiters: &mut Vec<tokio::sync::oneshot::Sender<()>>,
+    inflight: &mut Option<InFlight>,
+) {
+    finish(target, rebound, inflight).await;
+    let batch = std::mem::take(buffer);
+    let mut binding = target.clone();
+    let task_inner = inner.clone();
+    let handle = tokio::spawn(async move {
+        flush(&task_inner, &mut binding, batch).await;
+        binding
+    });
+    *inflight = Some(InFlight {
+        handle,
+        waiters: std::mem::take(waiters),
+    });
+}
+
+/// Wait for the batch in flight, if any, and answer its waiters.
+async fn finish(target: &mut WorkerStream, rebound: &mut bool, inflight: &mut Option<InFlight>) {
+    if let Some(flight) = inflight.take() {
+        let done = flight.handle.await;
+        adopt(target, rebound, done, flight.waiters);
+    }
+}
+
+/// Take over the binding a finished flush resolved (it re-reads the
+/// stream before every attempt), keeping what the worker learned while
+/// the flush ran, then answer the batch's waiters.
+fn adopt(
+    target: &mut WorkerStream,
+    rebound: &mut bool,
+    done: Result<WorkerStream, tokio::task::JoinError>,
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+) {
+    match done {
+        Ok(resolved) => {
+            let refresh = target.refresh;
+            let promoted = target.document_mode && resolved.id == target.id;
+            *target = WorkerStream {
+                document_mode: resolved.document_mode || promoted,
+                ..resolved
+            };
+            if *rebound {
+                target.refresh = refresh;
+            }
+        }
+        // flush() catches build panics itself; anything else leaves the
+        // batch unconfirmed in the WAL for replay. Keep the old binding.
+        Err(e) => error!(stream = %target.name, error = %e, "split flush task failed; its docs replay from the WAL"),
+    }
+    *rebound = false;
+    for done in waiters {
+        let _ = done.send(());
     }
 }
 
@@ -975,8 +1113,7 @@ async fn resolve_target(inner: &Arc<PipelineInner>, target: &mut WorkerStream) -
     }
 }
 
-async fn flush(inner: &Arc<PipelineInner>, target: &mut WorkerStream, buffer: &mut Vec<WorkItem>) {
-    let mut batch = std::mem::take(buffer);
+async fn flush(inner: &Arc<PipelineInner>, target: &mut WorkerStream, mut batch: Vec<WorkItem>) {
     let count = batch.len() as u64;
     inner.metrics.queue_depth.fetch_sub(count, Ordering::Relaxed);
     let positions: Vec<WalPos> = batch.iter().map(|item| item.pos).collect();

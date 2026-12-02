@@ -300,6 +300,7 @@ async fn main() -> anyhow::Result<()> {
                 max_batch_secs: config.ingest.max_batch_secs,
                 document_max_batch_secs: config.ingest.document_max_batch_secs,
                 queue_capacity: config.ingest.queue_capacity,
+                queue_wait: std::time::Duration::from_secs(config.ingest.queue_wait_secs),
                 work_dir: data_dir.join("staging"),
                 memory_budget: config.ingest.memory_budget_mb << 20,
                 node_id: config.node_id(),
