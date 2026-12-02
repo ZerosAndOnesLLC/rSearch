@@ -125,6 +125,69 @@ eq "_cat/indices missing index" "$(curl -s "$U/_cat/indices/missing?format=json"
 eq "_cat/indices glob matching nothing" "$(curl -s "$U/_cat/indices/nomatch-*?format=json")" '[]'
 eq "_cat/indices bare keeps JSON" "$(curl -s "$U/_cat/indices" | jq -r '.[] | select(.index=="objmap") | .mode')" 'log'
 
+##########################################################################
+say "C. aggregations: calendar intervals, auto_date_histogram, composite, shapes"
+curl -s -XPUT "$U/aggs" -H "$J" -d '{"mappings":{"properties":{"@timestamp":{"type":"date"},
+  "svc":{"type":"keyword"},"n":{"type":"long"},"msg":{"type":"text"},"ev":{"properties":{"at":{"type":"date"}}}}}}' >/dev/null
+cat <<'DOCS' | curl -s -XPOST "$U/aggs/_bulk?refresh=true" -H "$ND" --data-binary @- >/dev/null
+{"index":{}}
+{"@timestamp":"2023-03-01T00:00:00Z","svc":"s0","n":0,"msg":"hello","ev":{"at":"2023-01-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-01T01:04:00Z","svc":"s1","n":50,"msg":"hello","ev":{"at":"2023-02-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-01T02:08:00Z","svc":"s2","n":100,"msg":"hello","ev":{"at":"2023-03-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-01T03:12:00Z","svc":"s0","n":150,"msg":"hello","ev":{"at":"2023-04-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-01T04:16:00Z","svc":"s1","n":200,"msg":"hello","ev":{"at":"2023-01-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-01T05:20:00Z","svc":"s2","n":250,"msg":"hello","ev":{"at":"2023-02-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-02T00:24:00Z","svc":"s0","n":300,"msg":"hello","ev":{"at":"2023-03-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-02T01:28:00Z","svc":"s1","n":350,"msg":"hello","ev":{"at":"2023-04-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-02T02:32:00Z","svc":"s2","n":400,"msg":"hello","ev":{"at":"2023-01-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-02T03:36:00Z","svc":"s0","n":450,"msg":"hello","ev":{"at":"2023-02-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-02T04:40:00Z","svc":"s1","n":500,"msg":"hello","ev":{"at":"2023-03-15T00:00:00Z"}}
+{"index":{}}
+{"@timestamp":"2023-03-02T05:44:00Z","svc":"s2","n":550,"msg":"hello","ev":{"at":"2023-04-15T00:00:00Z"}}
+DOCS
+curl -s -XPOST "$U/aggs/_refresh" >/dev/null
+aq() { curl -s "$U/aggs/_search" -H "$J" -d "$1"; }
+eq "auto_date_histogram picks OpenSearch's interval" "$(aq '{"size":0,"aggs":{"a":{"auto_date_histogram":{"field":"@timestamp","buckets":4}}}}' | jq -c '.aggregations.a | [.interval, [.buckets[] | [.key_as_string, .doc_count]]]')" \
+  '["12h",[["2023-03-01T00:00:00.000Z",6],["2023-03-01T12:00:00.000Z",0],["2023-03-02T00:00:00.000Z",6]]]'
+eq "auto_date_histogram per parent bucket, with a sub-aggregation" "$(aq '{"size":0,"aggs":{"t":{"terms":{"field":"svc","size":3},"aggs":{"a":{"auto_date_histogram":{"field":"@timestamp","buckets":2},"aggs":{"mx":{"max":{"field":"n"}}}}}}}}' | jq -c '[.aggregations.t.buckets[] | [.key, .a.interval, [.a.buckets[] | [.key_as_string, .doc_count, .mx.value]]]]')" \
+  '[["s0","1d",[["2023-03-01T00:00:00.000Z",2,150.0],["2023-03-02T00:00:00.000Z",2,450.0]]],["s1","1d",[["2023-03-01T00:00:00.000Z",2,200.0],["2023-03-02T00:00:00.000Z",2,500.0]]],["s2","1d",[["2023-03-01T00:00:00.000Z",2,250.0],["2023-03-02T00:00:00.000Z",2,550.0]]]]'
+eq "auto_date_histogram over months" "$(aq '{"size":0,"aggs":{"a":{"auto_date_histogram":{"field":"ev.at","buckets":2}}}}' | jq -c '.aggregations.a | [.interval, [.buckets[] | [.key_as_string, .doc_count]]]')" \
+  '["3M",[["2023-01-01T00:00:00.000Z",9],["2023-04-01T00:00:00.000Z",3]]]'
+eq "calendar_interval hour" "$(aq '{"size":0,"aggs":{"h":{"date_histogram":{"field":"@timestamp","calendar_interval":"hour"}}}}' | jq -c '[.aggregations.h.buckets[] | [.key_as_string, .doc_count]] | .[0:3]')" \
+  '[["2023-03-01T00:00:00.000Z",1],["2023-03-01T01:00:00.000Z",1],["2023-03-01T02:00:00.000Z",1]]'
+eq "calendar_interval month" "$(aq '{"size":0,"aggs":{"m":{"date_histogram":{"field":"ev.at","calendar_interval":"month"}}}}' | jq -c '[.aggregations.m.buckets[] | [.key_as_string, .doc_count]]')" \
+  '[["2023-01-01T00:00:00.000Z",3],["2023-02-01T00:00:00.000Z",3],["2023-03-01T00:00:00.000Z",3],["2023-04-01T00:00:00.000Z",3]]'
+eq "calendar_interval quarter" "$(aq '{"size":0,"aggs":{"m":{"date_histogram":{"field":"ev.at","calendar_interval":"quarter"}}}}' | jq -c '[.aggregations.m.buckets[] | [.key_as_string, .doc_count]]')" \
+  '[["2023-01-01T00:00:00.000Z",9],["2023-04-01T00:00:00.000Z",3]]'
+eq "calendar_interval week (Monday)" "$(aq '{"size":0,"aggs":{"w":{"date_histogram":{"field":"@timestamp","calendar_interval":"week"}}}}' | jq -c '[.aggregations.w.buckets[] | [.key_as_string, .doc_count]]')" \
+  '[["2023-02-27T00:00:00.000Z",12]]'
+eq "composite: default size, calendar day, plain after_key" "$(aq '{"size":0,"aggs":{"c":{"composite":{"sources":[{"d":{"date_histogram":{"field":"@timestamp","calendar_interval":"day"}}},{"s":{"terms":{"field":"svc","order":"desc"}}}]}}}}' | jq -cS '.aggregations.c | [.after_key, (.buckets|length), .buckets[0]]')" \
+  '[{"d":1677715200000,"s":"s0"},6,{"doc_count":2,"key":{"d":1677628800000,"s":"s2"}}]'
+eq "a time-pruned search still answers every aggregation" "$(aq '{"size":0,"query":{"range":{"@timestamp":{"gte":"2030-01-01"}}},"aggs":{"t":{"terms":{"field":"svc"}},"m":{"max":{"field":"n"}}}}' | jq -cS '[._shards.total, .aggregations]')" \
+  '[1,{"m":{"value":null},"t":{"buckets":[],"doc_count_error_upper_bound":0,"sum_other_doc_count":0}}]'
+eq "range keys and fractional bounds" "$(aq '{"size":0,"aggs":{"r":{"range":{"field":"n","ranges":[{"to":100.5},{"from":100.5}]}}}}' | jq -c '[.aggregations.r.buckets[] | [.key, .doc_count]]')" \
+  '[["*-100.5",2],["100.5-*",10]]'
+eq "terms on a text field is a 400" "$(aq '{"size":0,"aggs":{"t":{"terms":{"field":"msg"}}}}' | jq -c '[.status, .error.root_cause[0].type]')" \
+  '[400,"illegal_argument_exception"]'
+eq "date min in epoch millis with value_as_string" \
+  "$(aq '{"size":0,"aggs":{"mn":{"min":{"field":"@timestamp"}},"vc":{"value_count":{"field":"n"}}}}' | jq -c '[(.aggregations.mn.value == 1677628800000), .aggregations.mn.value_as_string, .aggregations.vc.value]')" \
+  '[true,"2023-03-01T00:00:00.000Z",12]'
+say "  composite paging round-trips after_key"
+AK=$(aq '{"size":0,"aggs":{"c":{"composite":{"size":2,"sources":[{"d":{"date_histogram":{"field":"@timestamp","calendar_interval":"1h"}}},{"s":{"terms":{"field":"svc"}}}]}}}}' | jq -c .aggregations.c.after_key)
+eq "page 1 after_key" "$AK" '{"d":1677632400000,"s":"s1"}'
+eq "page 2 continues past it" "$(aq "{\"size\":0,\"aggs\":{\"c\":{\"composite\":{\"size\":2,\"after\":$AK,\"sources\":[{\"d\":{\"date_histogram\":{\"field\":\"@timestamp\",\"calendar_interval\":\"1h\"}}},{\"s\":{\"terms\":{\"field\":\"svc\"}}}]}}}}" | jq -c '[.aggregations.c.buckets[].key]')" \
+  '[{"d":1677636000000,"s":"s2"},{"d":1677639600000,"s":"s0"}]'
+
 #@@NEXT@@
 
 say "PASS: OpenSearch Benchmark parity (Phase 17)"

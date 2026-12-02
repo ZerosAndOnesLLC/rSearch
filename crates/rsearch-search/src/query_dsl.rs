@@ -143,6 +143,11 @@ pub fn rewrite_agg_fields(schema: &MappedSchema, aggs: &Value) -> Value {
                         (k.clone(), Value::String(rewritten))
                     } else if k == "interval" && v.is_string() {
                         ("fixed_interval".to_string(), v.clone())
+                    } else if k == "composite" && v.get("after").is_some_and(Value::is_object) {
+                        let mut composite = rewrite_agg_fields(schema, v);
+                        encode_composite_after(schema, v, &mut composite);
+                        (k.clone(), composite)
+
                     } else {
                         (k.clone(), rewrite_agg_fields(schema, v))
                     }
@@ -157,13 +162,170 @@ pub fn rewrite_agg_fields(schema: &MappedSchema, aggs: &Value) -> Value {
     }
 }
 
-/// Tantivy serializes every histogram bucket key as a JSON float, but
-/// Elasticsearch returns integer epoch millis for `date_histogram` — and
-/// clients that read the key with `as_i64()` see every bucket as missing
-/// otherwise (issue #32). Walk the final aggregation response alongside
-/// the aggs request and convert whole-number `date_histogram` keys to
-/// integers. Plain `histogram` keys stay doubles, matching ES.
-pub fn fix_date_histogram_keys(aggs_request: &Value, response: &mut Value) {
+/// Refuse an aggregation on a mapped `text` field the way OpenSearch does
+/// (it has no doc values: a 400, not Tantivy's fast-field error). `filter`
+/// and `filters` bodies are queries — `exists` on a text field is fine
+/// there — so they are not inspected.
+pub(crate) fn check_agg_fields(schema: &MappedSchema, aggs: &Value) -> SearchResult<()> {
+    match aggs {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if matches!(key.as_str(), "filter" | "filters") {
+                    continue;
+                }
+                if key == "field"
+                    && let Some(name) = value.as_str()
+                    && schema.fields.get(name).is_some_and(|f| f.ty == FieldType::Text)
+                {
+                    return Err(SearchError::BadRequest(format!(
+                        "Text fields are not optimised for operations that require per-document \
+                         field data like aggregations and sorting, so these operations are disabled \
+                         by default. Please use a keyword field instead. Alternatively, set \
+                         fielddata=true on [{name}] in order to load field data by uninverting the \
+                         inverted index. Note that this can use significant memory."
+                    )));
+                }
+                check_agg_fields(schema, value)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(|v| check_agg_fields(schema, v)),
+        _ => Ok(()),
+    }
+}
+
+/// A composite `after` as the client sends it (OpenSearch's plain
+/// values, from a previous `after_key`) in Tantivy's typed encoding,
+/// keyed by each source's column type: `dt:` nanos for date sources,
+/// `i64:`/`f64:` for numeric fields, `str:` for strings.
+fn encode_composite_after(schema: &MappedSchema, original: &Value, rewritten: &mut Value) {
+    let Some(after) = original.get("after").and_then(Value::as_object) else { return };
+    let mut kinds: std::collections::HashMap<String, (&str, Option<&str>)> = Default::default();
+    for source in original.get("sources").and_then(Value::as_array).into_iter().flatten() {
+        for (name, def) in source.as_object().into_iter().flatten() {
+            for kind in ["terms", "histogram", "date_histogram"] {
+                if let Some(params) = def.get(kind) {
+                    kinds.insert(name.clone(), (kind, params.get("field").and_then(Value::as_str)));
+                }
+            }
+        }
+    }
+    let mut encoded = serde_json::Map::new();
+    for (name, value) in after {
+        let (kind, field) = kinds.get(name).copied().unwrap_or(("terms", None));
+        let field_type = field.and_then(|f| match resolve(schema, f) {
+            Resolved::Timestamp(_) => Some(FieldType::Date),
+            Resolved::Typed(_, ty) => Some(ty),
+            _ => None,
+        });
+        let text = match value {
+            Value::Null => "null:".to_string(),
+            Value::Bool(b) => format!("bool:{b}"),
+            Value::String(s) if field_type == Some(FieldType::Ip) => format!("ip:{s}"),
+            // A value already in Tantivy's form (an after_key from an older
+            // rSearch) passes through; a date source given a date string is
+            // read as one.
+            Value::String(s) => match s.split_once(':') {
+                Some(("str" | "i64" | "u64" | "f64" | "dt" | "bool" | "ip" | "null", _)) => s.clone(),
+                _ if kind == "date_histogram" || field_type == Some(FieldType::Date) => {
+                    match parse_time_millis(value) {
+                        Some(millis) => format!("dt:{}", millis.saturating_mul(1_000_000)),
+                        None => format!("str:{s}"),
+                    }
+                }
+                _ => format!("str:{s}"),
+            },
+            Value::Number(n) => {
+                if kind == "date_histogram" || field_type == Some(FieldType::Date) {
+                    format!("dt:{}", n.as_f64().map_or(0, |m| m as i64).saturating_mul(1_000_000))
+                } else if kind == "histogram" || field_type == Some(FieldType::Double) {
+                    format!("f64:{}", n.as_f64().unwrap_or_default())
+                } else if let Some(i) = n.as_i64() {
+                    format!("i64:{i}")
+                } else if let Some(u) = n.as_u64() {
+                    format!("u64:{u}")
+                } else {
+                    format!("f64:{}", n.as_f64().unwrap_or_default())
+                }
+            }
+            other => format!("str:{other}"),
+        };
+        encoded.insert(name.clone(), Value::String(text));
+    }
+    rewritten["after"] = Value::Object(encoded);
+}
+
+/// A Tantivy composite `after_key` value as OpenSearch prints it: dates
+/// as epoch millis, numbers and strings plain.
+fn decode_after_key(value: &Value) -> Value {
+    let Some(s) = value.as_str() else { return value.clone() };
+    let Some((kind, raw)) = s.split_once(':') else { return value.clone() };
+    match kind {
+        "str" | "ip" => Value::String(raw.to_string()),
+        "bool" => raw.parse::<bool>().map_or(value.clone(), Value::Bool),
+        "i64" => raw.parse::<i64>().map_or(value.clone(), Value::from),
+        "u64" => raw.parse::<u64>().map_or(value.clone(), Value::from),
+        "f64" => raw.parse::<f64>().map_or(value.clone(), Value::from),
+        "dt" => raw.parse::<i64>().map_or(value.clone(), |nanos| Value::from(nanos / 1_000_000)),
+        "null" => Value::Null,
+        _ => value.clone(),
+    }
+}
+
+/// Whether an aggregation `field` is a date: the timestamp aliases, or a
+/// mapped `date` field.
+fn is_date_field(schema: Option<&MappedSchema>, name: &str) -> bool {
+    TIMESTAMP_ALIASES.contains(&name)
+        || schema
+            .and_then(|s| s.fields.get(name))
+            .is_some_and(|f| f.ty == FieldType::Date)
+}
+
+/// A double the way Java's `Double.toString` prints it — how OpenSearch
+/// writes `range` bucket keys (`100.0`, `100.5`, `2.0E7`).
+fn java_double(value: f64) -> String {
+    if value == 0.0 {
+        return "0.0".to_string();
+    }
+    let abs = value.abs();
+    if (1e-3..1e7).contains(&abs) {
+        let s = format!("{value}");
+        if s.contains('.') { s } else { format!("{s}.0") }
+    } else {
+        let s = format!("{value:E}");
+        match s.split_once('E') {
+            Some((mantissa, exp)) if !mantissa.contains('.') => format!("{mantissa}.0E{exp}"),
+            _ => s,
+        }
+    }
+}
+
+/// Tantivy holds dates as nanoseconds: a date metric comes back in them.
+/// OpenSearch reports epoch millis plus the formatted value.
+fn date_metric(value: &mut Value, string_key: &str, parent: &mut serde_json::Map<String, Value>) {
+    if let Some(nanos) = value.as_f64() {
+        // A double, as OpenSearch reports metric values.
+        let millis = nanos / 1e6;
+        *value = serde_json::Number::from_f64(millis).map_or(Value::Null, Value::Number);
+        parent.insert(
+            string_key.to_string(),
+            Value::String(crate::date_aggs::format_millis(millis.floor() as i64)),
+        );
+    }
+}
+
+/// Bring Tantivy's aggregation results to OpenSearch's shapes, walking
+/// the response alongside the request. Tantivy serializes every histogram
+/// bucket key as a JSON float, but OpenSearch returns integer epoch millis
+/// for `date_histogram` — clients reading the key with `as_i64()` see every
+/// bucket as missing otherwise (issue #32); plain `histogram` keys stay
+/// doubles. Also, walking
+/// the response alongside the request: integer `date_histogram` keys and
+/// OpenSearch-formatted `key_as_string`; date metrics (`min`, `max`,
+/// `avg`, `sum`, `stats`, `percentiles`) in epoch millis with their
+/// `*_as_string`; integer `value_count`; `range` buckets echoing the
+/// requested bounds with Java-formatted keys.
+pub(crate) fn fix_agg_shapes(schema: Option<&MappedSchema>, aggs_request: &Value, response: &mut Value) {
     let Some(requests) = aggs_request.as_object() else {
         return;
     };
@@ -171,6 +333,72 @@ pub fn fix_date_histogram_keys(aggs_request: &Value, response: &mut Value) {
         let (Some(spec), Some(result)) = (spec.as_object(), response.get_mut(name)) else {
             continue;
         };
+        let field_of = |ty: &str| spec.get(ty).and_then(|p| p.get("field")).and_then(Value::as_str);
+        let date_field = |ty: &str| field_of(ty).is_some_and(|f| is_date_field(schema, f));
+        if let Some(obj) = result.as_object_mut() {
+            for ty in ["min", "max", "avg", "sum"] {
+                if spec.contains_key(ty) && date_field(ty) {
+                    let mut value = obj.get("value").cloned().unwrap_or(Value::Null);
+                    date_metric(&mut value, "value_as_string", obj);
+                    obj.insert("value".into(), value);
+                }
+            }
+            for ty in ["stats", "extended_stats"] {
+                if spec.contains_key(ty) && date_field(ty) {
+                    for stat in ["min", "max", "avg", "sum"] {
+                        let mut value = obj.get(stat).cloned().unwrap_or(Value::Null);
+                        date_metric(&mut value, &format!("{stat}_as_string"), obj);
+                        obj.insert(stat.into(), value);
+                    }
+                }
+            }
+            if spec.contains_key("percentiles")
+                && date_field("percentiles")
+                && let Some(Value::Object(values)) = obj.get_mut("values")
+            {
+                let keys: Vec<String> = values.keys().cloned().collect();
+                for key in keys {
+                    let mut value = values[&key].clone();
+                    date_metric(&mut value, &format!("{key}_as_string"), values);
+                    values.insert(key, value);
+                }
+            }
+            if spec.contains_key("composite")
+                && let Some(Value::Object(after)) = obj.get_mut("after_key")
+            {
+                for value in after.values_mut() {
+                    *value = decode_after_key(value);
+                }
+            }
+            if spec.contains_key("value_count")
+                && let Some(value) = obj.get_mut("value")
+                && let Some(n) = float_as_exact_i64(value)
+            {
+                *value = Value::from(n);
+            }
+            if let Some(ranges) = spec
+                .get("range")
+                .and_then(|r| r.get("ranges"))
+                .and_then(Value::as_array)
+                && let Some(Value::Array(buckets)) = obj.get_mut("buckets")
+                && buckets.len() == ranges.len()
+            {
+                for (bucket, range) in buckets.iter_mut().zip(ranges) {
+                    let from = range.get("from").and_then(Value::as_f64);
+                    let to = range.get("to").and_then(Value::as_f64);
+                    if let Some(from) = from {
+                        bucket["from"] = Value::from(from);
+                    }
+                    if let Some(to) = to {
+                        bucket["to"] = Value::from(to);
+                    }
+                    if range.get("key").is_none() {
+                        let side = |v: Option<f64>| v.map_or("*".to_string(), java_double);
+                        bucket["key"] = Value::String(format!("{}-{}", side(from), side(to)));
+                    }
+                }
+            }
+        }
         let is_date_histogram = spec.contains_key("date_histogram");
         let sub_aggs = spec.get("aggs").or_else(|| spec.get("aggregations"));
         let buckets: Option<Vec<&mut Value>> = match result.get_mut("buckets") {
@@ -185,12 +413,19 @@ pub fn fix_date_histogram_keys(aggs_request: &Value, response: &mut Value) {
                 for bucket in buckets {
                     if is_date_histogram
                         && let Some(key) = bucket.get_mut("key")
-                        && let Some(millis) = float_as_exact_i64(key)
                     {
-                        *key = Value::from(millis);
+                        if let Some(millis) = float_as_exact_i64(key) {
+                            *key = Value::from(millis);
+                        }
+                        if let Some(millis) = bucket.get("key").and_then(Value::as_i64)
+                            && bucket.get("key_as_string").is_some()
+                        {
+                            bucket["key_as_string"] =
+                                Value::String(crate::date_aggs::format_millis(millis));
+                        }
                     }
                     if let Some(sub) = sub_aggs {
-                        fix_date_histogram_keys(sub, bucket);
+                        fix_agg_shapes(schema, sub, bucket);
                     }
                 }
             }
@@ -198,7 +433,7 @@ pub fn fix_date_histogram_keys(aggs_request: &Value, response: &mut Value) {
             // directly on the result object.
             None => {
                 if let Some(sub) = sub_aggs {
-                    fix_date_histogram_keys(sub, result);
+                    fix_agg_shapes(schema, sub, result);
                 }
             }
         }
@@ -1790,7 +2025,7 @@ mod tests {
                 {"key": 1_786_672_800_000.0_f64, "doc_count": 3},
             ]}
         });
-        fix_date_histogram_keys(&aggs, &mut response);
+        fix_agg_shapes(None, &aggs, &mut response);
         let buckets = response["hist"]["buckets"].as_array().unwrap();
         assert_eq!(buckets[0]["key"].as_i64(), Some(1_786_669_200_000));
         assert_eq!(buckets[1]["key"].as_i64(), Some(1_786_672_800_000));
@@ -1803,6 +2038,39 @@ mod tests {
     }
 
     #[test]
+    fn date_metrics_ranges_and_counts_match_opensearch() {
+        let aggs = serde_json::json!({
+            "mn": {"min": {"field": "@timestamp"}},
+            "st": {"stats": {"field": "@timestamp"}},
+            "pc": {"percentiles": {"field": "@timestamp"}},
+            "vc": {"value_count": {"field": "@timestamp"}},
+            "r": {"range": {"field": "n", "ranges": [{"to": 100}, {"from": 100.5, "to": 2e7}, {"from": 2e7, "key": "big"}]}},
+        });
+        let mut response = serde_json::json!({
+            "mn": {"value": 1.672531201e18},
+            "st": {"count": 2, "min": 1.672531201e18, "max": 1.672534798e18, "avg": 1.6725329995e18, "sum": 3.345065999e18},
+            "pc": {"values": {"50.0": 1.672533048e18}},
+            "vc": {"value": 1000.0},
+            "r": {"buckets": [
+                {"key": "*-100", "to": 100.0, "doc_count": 0},
+                {"key": "101-20000000", "from": 101.0, "to": 2e7, "doc_count": 3},
+                {"key": "big", "from": 2e7, "doc_count": 0},
+            ]},
+        });
+        fix_agg_shapes(None, &aggs, &mut response);
+        assert_eq!(response["mn"], serde_json::json!({"value": 1672531201000.0, "value_as_string": "2023-01-01T00:00:01.000Z"}));
+        assert_eq!(response["st"]["max_as_string"], "2023-01-01T00:59:58.000Z");
+        assert_eq!(response["st"]["count"], 2);
+        assert_eq!(response["pc"]["values"]["50.0_as_string"], "2023-01-01T00:30:48.000Z");
+        assert_eq!(serde_json::to_string(&response["vc"]["value"]).unwrap(), "1000");
+        let keys: Vec<&str> = response["r"]["buckets"].as_array().unwrap().iter().map(|b| b["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, vec!["*-100.0", "100.5-2.0E7", "big"]);
+        assert_eq!(response["r"]["buckets"][1]["from"], 100.5);
+        assert_eq!(java_double(0.0005), "5.0E-4");
+        assert_eq!(java_double(-3.25), "-3.25");
+    }
+
+    #[test]
     fn plain_histogram_keys_stay_floats() {
         // ES returns doubles for numeric `histogram`; only date_histogram
         // keys are converted.
@@ -1812,7 +2080,7 @@ mod tests {
         let mut response = serde_json::json!({
             "sizes": {"buckets": [{"key": 200.0_f64, "doc_count": 1}]}
         });
-        fix_date_histogram_keys(&aggs, &mut response);
+        fix_agg_shapes(None, &aggs, &mut response);
         assert!(response["sizes"]["buckets"][0]["key"].is_f64());
     }
 
@@ -1834,7 +2102,7 @@ mod tests {
                 "hist": {"buckets": [{"key": 1_786_669_200_000.0_f64, "doc_count": 7}]}
             }
         });
-        fix_date_histogram_keys(&aggs, &mut response);
+        fix_agg_shapes(None, &aggs, &mut response);
         assert_eq!(
             response["errors"]["hist"]["buckets"][0]["key"].as_i64(),
             Some(1_786_669_200_000)
