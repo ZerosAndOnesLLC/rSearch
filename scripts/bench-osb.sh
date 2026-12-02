@@ -106,6 +106,8 @@ esac
 say "$SYSTEM: OSB $WORKLOAD ($WORKLOAD_PARAMS) against $TARGET"
 scripts/bench-sample.sh "${SAMPLER_ARGS[@]}" --interval 5 --csv "$PREFIX.csv" > "$PREFIX.sample" &
 SAMPLER=$!
+# OSB appends to an existing results file; start clean.
+rm -f "$OSB_HOME/last-results.md"
 set +e
 osb run --pipeline=benchmark-only --target-hosts="$TARGET" \
   --workload="$WORKLOAD" --workload-revision="$WORKLOAD_REV" \
