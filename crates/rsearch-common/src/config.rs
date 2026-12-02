@@ -516,9 +516,14 @@ pub struct IngestConfig {
     /// for a tighter time-to-searchable (a user saves a record and
     /// searches for it). `?refresh=wait_for` forces an immediate cut.
     pub document_max_batch_secs: u64,
-    /// Bound on the in-flight ingest queue (documents per stream) before
-    /// per-item 429s are returned.
+    /// Bound on the in-flight ingest queue (documents per stream).
     pub queue_capacity: usize,
+    /// How long a `_bulk` write waits for room in a full queue before
+    /// its item is rejected with a 429. Waiting is the backpressure
+    /// OpenSearch applies (its write pool queues whole requests), so a
+    /// burst during a split build slows clients instead of failing their
+    /// documents. `0` rejects at once.
+    pub queue_wait_secs: u64,
     /// Tantivy writer heap per stream worker, in megabytes.
     pub memory_budget_mb: usize,
     /// WAL segment rotation size, in megabytes.
@@ -547,6 +552,7 @@ impl Default for IngestConfig {
             max_batch_secs: 30,
             document_max_batch_secs: 5,
             queue_capacity: 100_000,
+            queue_wait_secs: 30,
             memory_budget_mb: 256,
             wal_segment_mb: 64,
             balance_bulk: true,
