@@ -11,6 +11,7 @@ mod auth_api;
 mod bulk_api;
 mod bulk_forward;
 mod cat_api;
+mod cluster_api;
 mod control;
 mod doc_api;
 mod index_settings;

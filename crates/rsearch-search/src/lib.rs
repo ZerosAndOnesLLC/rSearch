@@ -2,6 +2,7 @@
 //! Search path: OpenSearch query-DSL subset translated onto Tantivy,
 //! executed across published splits, merged into ES-shaped responses.
 
+mod date_aggs;
 mod error;
 mod executor;
 mod filter_agg;

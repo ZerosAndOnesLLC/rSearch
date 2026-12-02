@@ -22,7 +22,18 @@ pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/", get(search_api::root))
         .route("/health", get(health))
-        .route("/_cluster/health", get(cluster_health))
+        .route("/_cluster/health", get(crate::cluster_api::cluster_health))
+        .route("/_cluster/health/{index}", get(crate::cluster_api::index_health))
+        .route("/_nodes", get(crate::cluster_api::nodes_root))
+        .route("/_nodes/{a}", get(crate::cluster_api::nodes_1))
+        .route("/_nodes/{a}/{b}", get(crate::cluster_api::nodes_2))
+        .route("/_nodes/{a}/{b}/{c}", get(crate::cluster_api::nodes_3))
+        .route("/_stats", get(crate::cluster_api::stats_all))
+        .route("/_stats/{metric}", get(crate::cluster_api::stats_all_metric))
+        .route("/{index}/_stats", get(crate::cluster_api::stats_index))
+        .route("/{index}/_stats/{metric}", get(crate::cluster_api::stats_index_metric))
+        .route("/_forcemerge", post(crate::cluster_api::forcemerge_all))
+        .route("/{index}/_forcemerge", post(crate::cluster_api::forcemerge_index))
         .route("/_cat/nodes", get(cat_nodes))
         .route("/_rsearch/stats", get(node_stats))
         // GET is the Prometheus scrape; the other methods keep an index
@@ -169,6 +180,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(search_api::delete_index),
         )
         .route("/_cat/indices", get(crate::admin_api::cat_indices))
+        .route("/_cat/indices/{index}", get(crate::admin_api::cat_indices_named))
         .route("/_cat/aliases", get(crate::alias_api::cat_aliases))
         .route("/_cat/aliases/{name}", get(crate::alias_api::cat_aliases_named))
         // Index templates (16.3). GET also answers HEAD.
@@ -427,46 +439,6 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "node": state.node_id,
         "roles": state.roles.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "version": env!("CARGO_PKG_VERSION"),
-    }))
-}
-
-/// OpenSearch-compatible cluster health, backed by the node registry.
-async fn cluster_health(State(state): State<AppState>) -> Json<Value> {
-    let nodes = state
-        .metastore
-        .live_nodes(30.0)
-        .await
-        .map(|n| n.len() as i64)
-        .unwrap_or(1)
-        .max(1);
-    // red: no metastore quorum/leader or this replica can't serve reads;
-    // yellow: restore safe mode, or a member far behind the leader.
-    let m = state.metastore.metastore_metrics();
-    let safe_mode = state.metastore.safe_mode().await.unwrap_or(false);
-    let status = if !m.has_leader || !m.ready {
-        "red"
-    } else if safe_mode || m.max_follower_lag > 10_000 {
-        "yellow"
-    } else {
-        "green"
-    };
-    Json(json!({
-        "cluster_name": state.cluster_name,
-        "status": status,
-        "timed_out": false,
-        "number_of_nodes": nodes,
-        "number_of_data_nodes": nodes,
-        "discovered_master": m.has_leader,
-        "active_primary_shards": 0,
-        "active_shards": 0,
-        "relocating_shards": 0,
-        "initializing_shards": 0,
-        "unassigned_shards": 0,
-        "delayed_unassigned_shards": 0,
-        "number_of_pending_tasks": 0,
-        "number_of_in_flight_fetch": 0,
-        "task_max_waiting_in_queue_millis": 0,
-        "active_shards_percent_as_number": 100.0,
     }))
 }
 

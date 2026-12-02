@@ -199,7 +199,11 @@ impl ControlPlane {
             let leader_since = std::time::Instant::now();
             loop {
                 self.tick(leader_since).await;
-                tokio::time::sleep(Duration::from_secs(self.config.interval_secs)).await;
+                // `_forcemerge` cuts the wait short.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(self.config.interval_secs)) => {}
+                    _ = self.metrics.wake.notified() => {}
+                }
                 if !self.metastore.leadership_alive(&guard).await {
                     warn!(term = guard.term, "metastore leadership lost; abdicating");
                     break;
@@ -707,6 +711,7 @@ impl ControlPlane {
             self.merge_cursor.store(stream_id, Ordering::Relaxed);
 
             let stream = self.metastore.get_stream_by_id(stream_id).await?;
+            let _running = RunningMerge::start(&self.metrics, &stream.name);
             info!(
                 stream = %stream.name,
                 splits = group.len(),
@@ -1468,6 +1473,39 @@ const MERGE_WINDOW_PER_STREAM: i64 = 64;
 /// historical backfill) the merge slot every tick. Candidates must
 /// arrive time-ordered within each stream, as `small_published_splits`
 /// returns them.
+/// Counts one merge of an index in [`ControlMetrics::merges_running`] for
+/// as long as it lives, including when the merge fails part-way.
+///
+/// [`ControlMetrics::merges_running`]: crate::metrics::ControlMetrics::merges_running
+struct RunningMerge<'a> {
+    metrics: &'a crate::metrics::ControlMetrics,
+    index: String,
+}
+
+impl<'a> RunningMerge<'a> {
+    fn start(metrics: &'a crate::metrics::ControlMetrics, index: &str) -> Self {
+        *metrics
+            .merges_running
+            .lock()
+            .unwrap()
+            .entry(index.to_string())
+            .or_default() += 1;
+        Self { metrics, index: index.to_string() }
+    }
+}
+
+impl Drop for RunningMerge<'_> {
+    fn drop(&mut self) {
+        let mut running = self.metrics.merges_running.lock().unwrap();
+        if let Some(count) = running.get_mut(&self.index) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.index);
+            }
+        }
+    }
+}
+
 fn select_merge_group(
     small: &[SplitRecord],
     target_bytes: i64,

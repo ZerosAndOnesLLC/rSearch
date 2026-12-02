@@ -76,7 +76,9 @@ impl FieldType {
             // Common ES numeric aliases collapse onto our two numerics.
             "long" | "integer" | "short" | "byte" => Ok(Self::Long),
             "double" | "float" | "half_float" => Ok(Self::Double),
-            "text" => Ok(Self::Text),
+            // OpenSearch's position-less text: rSearch indexes it as
+            // `text` (phrases still work, as they do there).
+            "text" | "match_only_text" => Ok(Self::Text),
             "boolean" => Ok(Self::Boolean),
             "date" => Ok(Self::Date),
             "ip" => Ok(Self::Ip),
@@ -345,14 +347,104 @@ fn is_default(value: &Value, default: &Value) -> bool {
 /// Parsed index mapping: explicit field definitions plus the normalizers
 /// they reference. Unmapped fields are indexed dynamically under the
 /// `_dynamic` JSON field.
+///
+/// Object mappings (`{"agent": {"properties": {"id": ...}}}`) are
+/// flattened: every leaf is keyed by its full dotted path (`agent.id`),
+/// exactly as a dotted property name declares it in OpenSearch. The
+/// canonical stored form is that flat map; [`nest_properties`] renders it
+/// back in OpenSearch's object shape.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexMapping {
-    /// Field name -> declaration for explicitly mapped fields.
+    /// Full dotted path -> declaration for explicitly mapped fields.
     pub properties: BTreeMap<String, FieldDef>,
     /// Normalizer name -> resolved filter chain, as declared in the
     /// index's `settings.analysis.normalizer` when it was created.
     #[serde(default)]
     pub normalizers: BTreeMap<String, Normalizer>,
+    /// Object paths declared without any mapped leaf beneath them
+    /// (`{"host": {"type": "object"}}`), kept so `_mapping` echoes them.
+    #[serde(default)]
+    pub objects: std::collections::BTreeSet<String>,
+}
+
+/// Whether a property definition declares an object rather than a field:
+/// it has `properties`, or its `type` is `object`.
+fn is_object_def(obj: &Map<String, Value>) -> bool {
+    match obj.get("type").and_then(Value::as_str) {
+        Some("object") => true,
+        Some(_) => false,
+        None => obj.contains_key("properties"),
+    }
+}
+
+/// Parse one object declaration's own parameters. rSearch implements an
+/// object as a path prefix, so only OpenSearch's defaults are accepted for
+/// the parameters that would change how its leaves are indexed.
+fn check_object_params(path: &str, obj: &Map<String, Value>) -> IndexResult<()> {
+    for (key, value) in obj {
+        match key.as_str() {
+            "type" | "properties" => {}
+            "dynamic" => {
+                let on = value.as_bool() == Some(true) || value.as_str() == Some("true");
+                if !on {
+                    return Err(IndexError::MapperParsing(format!(
+                        "parameter [dynamic] on object mapper [{path}] is supported only at \
+                         its default value [true]"
+                    )));
+                }
+            }
+            "enabled" => {
+                if value.as_bool() != Some(true) {
+                    return Err(IndexError::MapperParsing(format!(
+                        "parameter [enabled] on object mapper [{path}] is supported only at \
+                         its default value [true]"
+                    )));
+                }
+            }
+            other => {
+                return Err(IndexError::MapperParsing(format!(
+                    "unknown parameter [{other}] on mapper [{path}] of type [object]"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Render a flat `properties` map (dotted keys, the canonical stored form)
+/// in OpenSearch's object shape: `{"a.b": X}` becomes
+/// `{"a": {"properties": {"b": X}}}`. An object declared empty stays
+/// `{"type": "object"}`; an object with children carries no `type`, as
+/// OpenSearch reports it.
+pub fn nest_properties(flat: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (path, def) in flat {
+        let mut node = &mut out;
+        let segments: Vec<&str> = path.split('.').collect();
+        let (last, parents) = segments.split_last().expect("split yields one segment");
+        for parent in parents {
+            let entry = node
+                .entry((*parent).to_string())
+                .or_insert_with(|| serde_json::json!({"properties": {}}));
+            if entry.get("type").and_then(Value::as_str) == Some("object") {
+                entry.as_object_mut().expect("object entry").remove("type");
+            }
+            if entry.get("properties").is_none() {
+                entry["properties"] = serde_json::json!({});
+            }
+            node = entry["properties"].as_object_mut().expect("properties object");
+        }
+        // An empty-object declaration never displaces an object that
+        // already has children.
+        let empty_object = def.get("type").and_then(Value::as_str) == Some("object");
+        match node.get(*last) {
+            Some(existing) if empty_object || existing.get("properties").is_some() => {}
+            _ => {
+                node.insert((*last).to_string(), def.clone());
+            }
+        }
+    }
+    out
 }
 
 impl IndexMapping {
@@ -368,7 +460,9 @@ impl IndexMapping {
                 normalizers.insert(name.clone(), parse_normalizer(name, def)?);
             }
         }
-        Self::parse(mapping, normalizers)
+        // A stored mapping is read back as written: it predates the
+        // field/object conflict check, so it is not re-validated here.
+        Self::parse(mapping, normalizers, false)
     }
 
     /// Parse a client `PUT /{index}` body: `mappings` validated against
@@ -386,34 +480,132 @@ impl IndexMapping {
                 normalizers.insert(name.clone(), parse_normalizer(name, def)?);
             }
         }
-        Self::parse(mappings, normalizers)
+        Self::parse(mappings, normalizers, true)
     }
 
     /// Parse a `PUT /{index}/_mapping` body: new fields may reference the
     /// normalizers the index was created with.
     pub fn from_mapping_update(mappings: &Value, existing: &Self) -> IndexResult<Self> {
-        Self::parse(mappings, existing.normalizers.clone())
+        Self::parse(mappings, existing.normalizers.clone(), true)
     }
 
-    fn parse(mapping: &Value, normalizers: BTreeMap<String, Normalizer>) -> IndexResult<Self> {
-        let mut properties = BTreeMap::new();
+    fn parse(
+        mapping: &Value,
+        normalizers: BTreeMap<String, Normalizer>,
+        strict: bool,
+    ) -> IndexResult<Self> {
+        let mut parsed = Self { normalizers, ..Default::default() };
         let Some(props) = mapping.get("properties") else {
-            return Ok(Self { properties, normalizers });
+            return Ok(parsed);
         };
         let props = props.as_object().ok_or_else(|| {
             IndexError::InvalidMapping("'properties' must be an object".to_string())
         })?;
-        for (name, def) in props {
+        for name in props.keys() {
             if name.starts_with('_') {
                 return Err(IndexError::InvalidMapping(format!(
                     "field name '{name}' is reserved"
                 )));
             }
-            properties.insert(name.clone(), FieldDef::from_json(name, def, true)?);
         }
-        let parsed = Self { properties, normalizers };
+        parsed.parse_properties("", props)?;
+        // A declared-empty object that also got leaves (`"a": {"type":
+        // "object"}` beside `"a.b": {...}`) is just an object with children.
+        let leaves: Vec<String> = parsed.properties.keys().cloned().collect();
+        parsed
+            .objects
+            .retain(|o| !leaves.iter().any(|l| l.starts_with(&format!("{o}."))));
+        if strict {
+            parsed.check_path_conflicts()?;
+        }
         parsed.check_normalizer_references()?;
         Ok(parsed)
+    }
+
+    /// Flatten one `properties` level beneath `prefix` (empty at the top)
+    /// into dotted leaf paths.
+    fn parse_properties(&mut self, prefix: &str, props: &Map<String, Value>) -> IndexResult<()> {
+        for (name, def) in props {
+            if name.is_empty() || name.split('.').any(str::is_empty) {
+                return Err(IndexError::MapperParsing(format!(
+                    "field name cannot be an empty string or contain empty path segments: [{prefix}{name}]"
+                )));
+            }
+            let path = format!("{prefix}{name}");
+            let obj = def.as_object().ok_or_else(|| {
+                IndexError::MapperParsing(format!("expected map for property [{path}]"))
+            })?;
+            if is_object_def(obj) {
+                check_object_params(&path, obj)?;
+                match obj.get("properties") {
+                    Some(Value::Object(children)) if !children.is_empty() => {
+                        self.parse_properties(&format!("{path}."), children)?;
+                    }
+                    Some(Value::Object(_)) | None | Some(Value::Null) => {
+                        self.objects.insert(path);
+                    }
+                    Some(_) => {
+                        return Err(IndexError::MapperParsing(format!(
+                            "[properties] must be an object on mapper [{path}]"
+                        )));
+                    }
+                }
+                continue;
+            }
+            let field = FieldDef::from_json(&path, def, prefix.is_empty())?;
+            let new_ty = field.declared.clone();
+            if let Some(old) = self.properties.insert(path.clone(), field) {
+                return Err(IndexError::MapperParsing(format!(
+                    "Failed to parse mapping [_doc]: mapper [{path}] cannot be changed from \
+                     type [{}] to [{new_ty}]",
+                    old.declared
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A path cannot be both a field and an object, and a declared
+    /// multi-field cannot collide with another field's path — OpenSearch
+    /// refuses both.
+    fn check_path_conflicts(&self) -> IndexResult<()> {
+        let paths: Vec<String> = self.paths().into_iter().map(|(p, _)| p).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for path in &paths {
+            if !seen.insert(path.as_str()) {
+                return Err(IndexError::MapperParsing(format!(
+                    "field [{path}] is defined more than once"
+                )));
+            }
+        }
+        for (path, def) in &self.properties {
+            let child = format!("{path}.");
+            let is_parent_of_leaf = self.properties.keys().any(|p| p.starts_with(&child));
+            if is_parent_of_leaf || self.objects.contains(path) {
+                return Err(IndexError::MapperParsing(format!(
+                    "Failed to parse mapping [_doc]: mapper [{path}] cannot be changed from \
+                     type [{}] to [ObjectMapper]",
+                    def.declared
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every object path the declared leaves sit beneath (`a` and `a.b`
+    /// for the leaf `a.b.c`): where a document's nested JSON must be
+    /// walked into to reach a mapped field.
+    pub fn object_prefixes(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for path in self.properties.keys() {
+            let mut end = 0;
+            while let Some(dot) = path[end..].find('.') {
+                end += dot;
+                out.insert(path[..end].to_string());
+                end += 1;
+            }
+        }
+        out
     }
 
     /// Every `normalizer` a field names must be defined, the way
@@ -445,11 +637,14 @@ impl IndexMapping {
     /// Render back into the stored shape: the ES `properties` block plus
     /// the resolved normalizer chains.
     pub fn to_json(&self) -> Value {
-        let props: Map<String, Value> = self
+        let mut props: Map<String, Value> = self
             .properties
             .iter()
             .map(|(name, def)| (name.clone(), def.to_json()))
             .collect();
+        for object in &self.objects {
+            props.insert(object.clone(), serde_json::json!({"type": "object"}));
+        }
         let mut out = Map::new();
         out.insert("properties".to_string(), Value::Object(props));
         if !self.normalizers.is_empty() {
@@ -591,6 +786,9 @@ pub struct MappedSchema {
     pub dynamic_raw: Option<Field>,
     /// The layout version this schema follows.
     pub schema_version: u32,
+    /// Object paths mapped leaves sit beneath (`agent` for `agent.id`):
+    /// where a document's nested JSON is walked to reach mapped fields.
+    pub object_prefixes: std::collections::BTreeSet<String>,
 }
 
 impl MappedSchema {
@@ -691,6 +889,7 @@ impl MappedSchema {
             )
         });
 
+        let object_prefixes = mapping.object_prefixes();
         Self {
             schema: builder.build(),
             source,
@@ -702,6 +901,7 @@ impl MappedSchema {
             seq,
             dynamic_raw,
             schema_version,
+            object_prefixes,
         }
     }
 
@@ -905,6 +1105,105 @@ mod tests {
         for name in ["a", "b"] {
             assert_eq!(legacy.fields[name].field, current.fields[name].field);
         }
+    }
+
+    #[test]
+    fn object_mappings_flatten_to_dotted_paths() {
+        let mapping = IndexMapping::from_request(
+            &serde_json::json!({"properties": {
+                "agent": {"type": "object", "properties": {
+                    "id": {"type": "keyword", "ignore_above": 1024},
+                    "meta": {"properties": {"size": {"type": "long"}}},
+                }},
+                "cloud": {"properties": {"region": {"type": "keyword"}}},
+                "host": {"type": "object"},
+                "event.dataset": {"type": "keyword"},
+                "log": {"dynamic": true, "enabled": true, "properties": {}},
+            }}),
+            None,
+        )
+        .unwrap();
+        let paths: Vec<&str> = mapping.properties.keys().map(String::as_str).collect();
+        assert_eq!(paths, vec!["agent.id", "agent.meta.size", "cloud.region", "event.dataset"]);
+        assert_eq!(
+            mapping.objects.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["host", "log"]
+        );
+        let prefixes = mapping.object_prefixes();
+        assert!(prefixes.contains("agent") && prefixes.contains("agent.meta"));
+        assert!(prefixes.contains("event"));
+        // The stored (flat) form parses back to the same mapping.
+        let stored = IndexMapping::from_json(&mapping.to_json()).unwrap();
+        assert_eq!(stored.properties.len(), 4);
+        assert_eq!(stored.objects.len(), 2);
+    }
+
+    #[test]
+    fn nested_rendering_matches_opensearch_shape() {
+        let mapping = IndexMapping::from_request(
+            &serde_json::json!({"properties": {
+                "agent": {"type": "object", "properties": {"id": {"type": "keyword"}}},
+                "event.dataset": {"type": "keyword"},
+                "host": {"type": "object"},
+                "n": {"type": "long"},
+            }}),
+            None,
+        )
+        .unwrap();
+        let flat = mapping.to_json()["properties"].as_object().unwrap().clone();
+        assert_eq!(
+            Value::Object(nest_properties(&flat)),
+            serde_json::json!({
+                "agent": {"properties": {"id": {"type": "keyword"}}},
+                "event": {"properties": {"dataset": {"type": "keyword"}}},
+                "host": {"type": "object"},
+                "n": {"type": "long"},
+            })
+        );
+    }
+
+    #[test]
+    fn object_mapping_conflicts_and_params_are_refused() {
+        let err = |m: serde_json::Value| {
+            IndexMapping::from_request(&m, None).unwrap_err().to_string()
+        };
+        assert_eq!(
+            err(serde_json::json!({"properties": {
+                "a": {"type": "keyword"}, "a.b": {"type": "keyword"}
+            }})),
+            "Failed to parse mapping [_doc]: mapper [a] cannot be changed from type [keyword] \
+             to [ObjectMapper]"
+        );
+        assert_eq!(
+            err(serde_json::json!({"properties": {
+                "a": {"properties": {"b": {"type": "keyword"}}}, "a.b": {"type": "long"}
+            }})),
+            "Failed to parse mapping [_doc]: mapper [a.b] cannot be changed from type [keyword] \
+             to [long]"
+        );
+        assert_eq!(
+            err(serde_json::json!({"properties": {"a": {"type": "object", "enabled": false}}})),
+            "parameter [enabled] on object mapper [a] is supported only at its default value [true]"
+        );
+        assert_eq!(
+            err(serde_json::json!({"properties": {"a": {"type": "object", "dynamic": "strict"}}})),
+            "parameter [dynamic] on object mapper [a] is supported only at its default value [true]"
+        );
+        assert!(
+            IndexMapping::from_request(
+                &serde_json::json!({"properties": {"a": {"type": "nested"}}}),
+                None
+            )
+            .is_err()
+        );
+        // A stored mapping is read back as written, even if it predates
+        // the conflict check.
+        assert!(
+            IndexMapping::from_json(&serde_json::json!({"properties": {
+                "a": {"type": "keyword"}, "a.b": {"type": "keyword"}
+            }}))
+            .is_ok()
+        );
     }
 
     #[test]

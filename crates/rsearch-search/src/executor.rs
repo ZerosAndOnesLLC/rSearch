@@ -28,7 +28,7 @@ use rsearch_storage::Storage;
 
 use crate::error::{SearchError, SearchResult};
 use crate::query_dsl::{
-    extract_time_bounds, fix_date_histogram_keys, rewrite_agg_fields, translate_query,
+    extract_time_bounds, rewrite_agg_fields, translate_query,
 };
 use crate::sort::{
     FieldCursor, FieldSortCollector, FieldSortPlan, SortSpec, SortValue, cmp_hits, resolve_sort,
@@ -193,7 +193,14 @@ impl SearchRequest {
                         })
                         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                 };
+                // A date string is read the way the timestamp field parses
+                // one, as OpenSearch accepts for a date sort.
                 let timestamp_millis = as_i64(&vals[0])
+                    .or_else(|| {
+                        vals[0]
+                            .as_str()
+                            .and_then(rsearch_index::parse_date_string)
+                    })
                     .ok_or_else(|| {
                         SearchError::BadRequest(
                             "search_after[0] must be the timestamp sort value (epoch millis)"
@@ -664,6 +671,7 @@ impl SearchService {
         let schema = cached.schema.clone();
         let aggregations: Option<Aggregations> = match &request.aggs {
             Some(aggs) => {
+                crate::query_dsl::check_agg_fields(&schema, aggs)?;
                 let json = rewrite_agg_fields(&schema, &crate::filter_agg::placeholder_filters(aggs));
                 Some(
                     serde_json::from_value(json)
@@ -738,7 +746,43 @@ impl SearchService {
     }
 
     /// Execute a search and return the full ES-shaped response body.
-    pub async fn search(&self, request: SearchRequest) -> SearchResult<Value> {
+    pub async fn search(&self, mut request: SearchRequest) -> SearchResult<Value> {
+        let Some(original) = request.aggs.take() else {
+            return self.search_inner(request).await;
+        };
+        // Date bucketing Tantivy lacks is planned around the run (see
+        // date_aggs): calendar units and composite defaults rewritten, and
+        // an `auto_date_histogram` sized from a min/max pre-pass.
+        let normalized = crate::date_aggs::normalize(&original)?;
+        let choices = if crate::date_aggs::has_auto(&normalized) {
+            let prepass = SearchRequest {
+                streams: request.streams.clone(),
+                ignore_unavailable: request.ignore_unavailable,
+                query: request.query.clone(),
+                stream_filters: request.stream_filters.clone(),
+                from: 0,
+                size: 0,
+                sort: SortSpec::Timestamp { desc: true },
+                aggs: Some(crate::date_aggs::prepass(&normalized)),
+                include_source: false,
+                track_total_hits: Some(0),
+                search_after: None,
+                search_after_values: None,
+            };
+            let response = Box::pin(self.search_inner(prepass)).await?;
+            crate::date_aggs::choices(&normalized, response.get("aggregations"))
+        } else {
+            crate::date_aggs::Choices::default()
+        };
+        request.aggs = Some(crate::date_aggs::main_aggs(&normalized, &choices)?);
+        let mut response = self.search_inner(request).await?;
+        if let Some(aggs) = response.get_mut("aggregations") {
+            crate::date_aggs::finish(&normalized, &choices, aggs);
+        }
+        Ok(response)
+    }
+
+    async fn search_inner(&self, request: SearchRequest) -> SearchResult<Value> {
         use futures::stream::{self, StreamExt};
 
         let started = Instant::now();
@@ -1003,17 +1047,18 @@ impl SearchService {
                         }
                     }
                 }
-                let final_result: Option<AggregationResults> = match fused {
-                    Some(fused) => Some(
-                        fused
-                            .into_final_result(aggs.clone(), default_limits())
-                            .map_err(|e| SearchError::Internal(e.to_string()))?,
-                    ),
-                    None => None,
-                };
+                // No split contributed (all pruned by time, or none
+                // published): OpenSearch still answers every requested
+                // aggregation, empty.
+                let final_result: Option<AggregationResults> = Some(
+                    fused
+                        .unwrap_or_default()
+                        .into_final_result(aggs.clone(), default_limits())
+                        .map_err(|e| SearchError::Internal(e.to_string()))?,
+                );
                 final_result.map(|r| {
                     let mut value = serde_json::to_value(r).unwrap_or(Value::Null);
-                    fix_date_histogram_keys(aggs_request, &mut value);
+                    crate::query_dsl::fix_agg_shapes(Some(&plans[0].cached.schema), aggs_request, &mut value);
                     value
                 })
             }
@@ -1024,7 +1069,9 @@ impl SearchService {
         let mut response = json!({
             "took": started.elapsed().as_millis() as u64,
             "timed_out": false,
-            "_shards": shards_json(splits.len(), &failures),
+            // Each searched index is at least one "shard", even when time
+            // pruning left none of its splits to open.
+            "_shards": shards_json(splits.len().max(plans.len()), &failures),
             "hits": {
                 "total": {"value": total, "relation": relation},
                 "max_score": Value::Null,
@@ -1464,6 +1511,14 @@ mod tests {
 
         // The timestamp is NOT unit-heuristic rescaled: small sort values
         // page as-is.
+        // A date string, as OpenSearch accepts for a date sort.
+        let parsed = SearchRequest::parse(
+            "logs",
+            &json!({"search_after": ["2023-01-01T23:59:58.000Z"]}),
+        )
+        .unwrap();
+        assert_eq!(parsed.search_after.unwrap().timestamp_millis, 1_672_617_598_000);
+        assert!(SearchRequest::parse("logs", &json!({"search_after": ["yesterday-ish"]})).is_err());
         let parsed = SearchRequest::parse("logs", &json!({"search_after": [1000, -1]})).unwrap();
         assert_eq!(parsed.search_after.unwrap().timestamp_millis, 1000);
         assert_eq!(parsed.search_after.unwrap().seq, Some(-1));
