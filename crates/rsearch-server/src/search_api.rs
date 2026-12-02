@@ -906,11 +906,31 @@ pub async fn put_mapping(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let incoming_props = body_json
-            .get("properties")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        // A field cannot become an object or the reverse: OpenSearch names
+        // the field side of the clash.
+        let ancestors = |path: &str| -> Vec<String> {
+            path.match_indices('.').map(|(i, _)| path[..i].to_string()).collect()
+        };
+        let mut new_paths: Vec<&String> = incoming.properties.keys().collect();
+        new_paths.extend(incoming.objects.iter());
+        for path in new_paths {
+            let below = format!("{path}.");
+            let clash = if incoming.properties.contains_key(path)
+                && (existing.objects.contains(path)
+                    || existing.properties.keys().any(|k| k.starts_with(&below)))
+            {
+                Some(path.clone())
+            } else {
+                ancestors(path).into_iter().find(|a| existing.properties.contains_key(a))
+            };
+            if let Some(field) = clash {
+                return es_error(
+                    StatusCode::BAD_REQUEST,
+                    "illegal_argument_exception",
+                    &format!("can't merge a non object mapping [{field}] with an object mapping"),
+                );
+            }
+        }
         for (name, def) in &incoming.properties {
             match existing.properties.get(name) {
                 Some(current) if current.ty != def.ty => {
@@ -926,14 +946,34 @@ pub async fn put_mapping(
                 }
                 Some(_) => {}
                 None => {
-                    if incoming_props.contains_key(name) {
-                        // Store the parsed form, so a declared multi-field or
-                        // `ignore_above` added later is honored like one
-                        // declared at creation (issue #85).
-                        merged.insert(name.clone(), def_to_json(def));
-                    }
+                    // Store the parsed form under its full dotted path, so a
+                    // declared multi-field or `ignore_above` added later is
+                    // honored like one declared at creation (issue #85), and
+                    // a field added inside an object lands beside its
+                    // siblings.
+                    merged.insert(name.clone(), def_to_json(def));
                 }
             }
+        }
+        for object in &incoming.objects {
+            let below = format!("{object}.");
+            if !merged.contains_key(object) && !merged.keys().any(|k| k.starts_with(&below)) {
+                merged.insert(object.clone(), json!({"type": "object"}));
+            }
+        }
+        // An object declared empty that now has a field beneath it is just
+        // an object with children.
+        let keys: Vec<String> = merged.keys().cloned().collect();
+        merged.retain(|k, v| {
+            v.get("type").and_then(Value::as_str) != Some("object")
+                || !keys.iter().any(|other| other.starts_with(&format!("{k}.")))
+        });
+        // A field may not turn into an object (or back) through an update.
+        if let Err(e) = rsearch_index::IndexMapping::from_mapping_update(
+            &json!({"properties": rsearch_index::nest_properties(&merged)}),
+            &existing,
+        ) {
+            return mapping_error(&e);
         }
         let mut mapping = stream.mapping.clone();
         if !mapping.is_object() {
@@ -989,7 +1029,7 @@ pub(crate) fn mapping_error_type(error: &rsearch_index::IndexError) -> &'static 
 fn def_to_json(def: &rsearch_index::FieldDef) -> Value {
     let single = rsearch_index::IndexMapping {
         properties: [("f".to_string(), def.clone())].into_iter().collect(),
-        normalizers: Default::default(),
+        ..Default::default()
     };
     single.to_json()["properties"]["f"].clone()
 }
@@ -1303,14 +1343,12 @@ async fn concrete_indices(state: &AppState, name: &str) -> Result<Vec<String>, c
 /// `float`, a boolean `boolean`. Nested paths become nested
 /// `properties`.
 async fn mappings_json(state: &AppState, stream: &rsearch_metastore::StreamRecord) -> Value {
-    let mut properties = stream
-        .mapping
-        .get("properties")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    if !properties.is_object() {
-        properties = json!({});
-    }
+    // Declared properties are stored flat (dotted paths); OpenSearch
+    // reports them as nested objects.
+    let mut properties = match stream.mapping.get("properties").and_then(Value::as_object) {
+        Some(flat) => Value::Object(rsearch_index::nest_properties(flat)),
+        None => json!({}),
+    };
     let dynamic = match state.metastore.stream_dynamic_fields(stream.id).await {
         Ok(fields) => fields,
         Err(e) => {
@@ -1378,9 +1416,14 @@ fn insert_dynamic_property(properties: &mut Value, path: &str, spec: Value) {
         let entry = map
             .entry(parent.clone())
             .or_insert_with(|| json!({"properties": {}}));
-        if !entry.is_object() || entry.get("type").is_some() {
+        if !entry.is_object()
+            || entry.get("type").is_some_and(|t| t.as_str() != Some("object"))
+        {
             // A mapped scalar field sits where an object would go.
             return;
+        }
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("type");
         }
         if entry.get("properties").is_none() {
             entry["properties"] = json!({});

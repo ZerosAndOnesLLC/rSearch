@@ -30,7 +30,7 @@ pub use exclusions::{ExcludeDocsQuery, ExclusionSet, Tombstone};
 pub use mapping::{
     CURRENT_SCHEMA_VERSION, DYNAMIC_FIELD, DYNAMIC_RAW_FIELD, FieldDef, FieldType, ID_FIELD,
     IndexMapping, KEYWORD_IGNORE_ABOVE, KEYWORD_SUBFIELD, MappedField, MappedSchema,
-    NORMALIZERS_KEY, SEQ_FIELD, SOURCE_FIELD, TIMESTAMP_FIELD,
+    NORMALIZERS_KEY, SEQ_FIELD, SOURCE_FIELD, TIMESTAMP_FIELD, nest_properties,
 };
 pub use normalizer::{Normalizer, NormalizerFilter};
 pub use split_file::{BundleMeta, FOOTER_TAIL_LEN, FileSpan, SplitMeta, parse_footer_tail, parse_meta};

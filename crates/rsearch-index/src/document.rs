@@ -165,25 +165,11 @@ impl DocumentConverter {
             (None, None) => unreachable!("serialized computed for source: None"),
         }
 
-        let mut dynamic = serde_json::Map::new();
-        for (key, value) in obj {
-            match self.schema.mapping.properties.get(&key) {
-                // A mapped field indexes into its own column and into
-                // every declared multi-field (issue #85). A value the
-                // field cannot parse is dropped here — the write path
-                // has already refused it on a document-mode index
-                // (issue #86), and a log-mode index keeps ingesting.
-                Some(def) => {
-                    let dropped = index_mapped(&mut out, &self.schema, &key, def, &value);
-                    if dropped > 0 {
-                        self.malformed_dropped
-                            .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                None => {
-                    dynamic.insert(key, value);
-                }
-            }
+        let mut dropped = 0;
+        let dynamic = self.split_mapped(&mut out, "", obj, &mut dropped);
+        if dropped > 0 {
+            self.malformed_dropped
+                .fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
         }
         if !dynamic.is_empty() {
             // The `.keyword` view: exact string values, with OpenSearch's
@@ -209,6 +195,100 @@ impl DocumentConverter {
         }
         Ok((out, timestamp))
     }
+
+    /// Index every mapped value in `obj` (whose keys sit beneath
+    /// `prefix`) and return what is left for `_dynamic`, keeping its JSON
+    /// nesting. A key's full dotted path is what the mapping is keyed by,
+    /// so `{"process": {"name": "x"}}` and `{"process.name": "x"}` both
+    /// reach a mapped `process.name` — as in OpenSearch. Objects (and
+    /// arrays of objects) are walked only where a mapped leaf lies below.
+    fn split_mapped(
+        &self,
+        out: &mut TantivyDocument,
+        prefix: &str,
+        obj: serde_json::Map<String, serde_json::Value>,
+        dropped: &mut u64,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut dynamic = serde_json::Map::new();
+        for (key, value) in obj {
+            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            // A mapped field indexes into its own column and into every
+            // declared multi-field (issue #85). A value the field cannot
+            // parse is dropped here — the write path has already refused
+            // it on a document-mode index (issue #86), and a log-mode
+            // index keeps ingesting.
+            if let Some(def) = self.schema.mapping.properties.get(&path) {
+                *dropped += index_mapped(out, &self.schema, &path, def, &value);
+                continue;
+            }
+            if !self.schema.object_prefixes.contains(&path) {
+                dynamic.insert(key, value);
+                continue;
+            }
+            match value {
+                serde_json::Value::Object(inner) => {
+                    let rest = self.split_mapped(out, &path, inner, dropped);
+                    if !rest.is_empty() {
+                        dynamic.insert(key, serde_json::Value::Object(rest));
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    let mut rest = Vec::new();
+                    for item in items {
+                        match item {
+                            serde_json::Value::Object(inner) => {
+                                let left = self.split_mapped(out, &path, inner, dropped);
+                                if !left.is_empty() {
+                                    rest.push(serde_json::Value::Object(left));
+                                }
+                            }
+                            other => rest.push(other),
+                        }
+                    }
+                    if !rest.is_empty() {
+                        dynamic.insert(key, serde_json::Value::Array(rest));
+                    }
+                }
+                other => {
+                    dynamic.insert(key, other);
+                }
+            }
+        }
+        dynamic
+    }
+}
+
+/// Visit every mapped value in `obj` (keys beneath `prefix`), walking
+/// nested objects and arrays of objects the way
+/// [`DocumentConverter::split_mapped`] does.
+fn for_each_mapped<'a>(
+    schema: &'a MappedSchema,
+    prefix: &str,
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    visit: &mut dyn FnMut(&str, &'a FieldDef, &'a serde_json::Value) -> IndexResult<()>,
+) -> IndexResult<()> {
+    for (key, value) in obj {
+        let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+        if let Some(def) = schema.mapping.properties.get(&path) {
+            visit(&path, def, value)?;
+            continue;
+        }
+        if !schema.object_prefixes.contains(&path) {
+            continue;
+        }
+        match value {
+            serde_json::Value::Object(inner) => for_each_mapped(schema, &path, inner, visit)?,
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let serde_json::Value::Object(inner) = item {
+                        for_each_mapped(schema, &path, inner, visit)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The subset of `obj` that gets a `.keyword` value: string leaves of at
@@ -474,12 +554,9 @@ impl MappedSchema {
         let Some(obj) = doc.as_object() else {
             return Err(IndexError::InvalidDocument("document must be an object".into()));
         };
-        for (key, value) in obj {
-            if let Some(def) = self.mapping.properties.get(key) {
-                validate_mapped(self, key, def, value)?;
-            }
-        }
-        Ok(())
+        for_each_mapped(self, "", obj, &mut |path, def, value| {
+            validate_mapped(self, path, def, value)
+        })
     }
 }
 
@@ -561,6 +638,58 @@ mod tests {
         // The parent and the declared sub-field both hold the value; the
         // `ignore_above` view holds nothing (issue #85).
         assert_eq!(names, vec!["name", "name.keyword"]);
+    }
+
+    #[test]
+    fn nested_json_reaches_dotted_mapped_fields() {
+        let mapping = serde_json::json!({"properties": {
+            "process": {"properties": {"name": {"type": "keyword"}}},
+            "metrics.size": {"type": "long"},
+            "tags": {"properties": {"k": {"type": "keyword"}}},
+        }});
+        // Nested objects, a literal dotted key, and an array of objects
+        // all reach their mapped leaf (OpenSearch treats them alike).
+        let values = indexed(
+            mapping.clone(),
+            serde_json::json!({
+                "process": {"name": "kernel", "pid": 7},
+                "metrics.size": 42,
+                "tags": [{"k": "a"}, {"k": "b", "extra": 1}],
+            }),
+        );
+        let names: Vec<&str> = values.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["metrics.size", "process.name", "tags.k", "tags.k"]);
+        assert!(values[0].1.contains("I64 at"), "{:?}", values[0]);
+        let strings: Vec<&str> = values[1..].iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(strings, vec!["kernel", "a", "b"]);
+        // Unmapped siblings stay dynamic at their own JSON path.
+        let schema = MappedSchema::build(IndexMapping::from_json(&mapping).unwrap());
+        let converter = DocumentConverter::new(schema.clone());
+        let doc = serde_json::json!({
+            "process": {"name": "k", "pid": 7},
+            "tags": [{"k": "a"}, {"k": "b", "extra": 1}, "loose"],
+            "other": {"name": "x"},
+        });
+        let mut dropped = 0;
+        let rest = converter.split_mapped(
+            &mut TantivyDocument::new(),
+            "",
+            doc.as_object().unwrap().clone(),
+            &mut dropped,
+        );
+        assert_eq!(
+            serde_json::Value::Object(rest),
+            serde_json::json!({
+                "process": {"pid": 7},
+                "tags": [{"extra": 1}, "loose"],
+                "other": {"name": "x"},
+            })
+        );
+        assert_eq!(dropped, 0);
+        // Validation sees nested values too.
+        assert!(schema
+            .validate_document(&serde_json::json!({"metrics": {"size": "abc"}}))
+            .is_err());
     }
 
     #[test]
