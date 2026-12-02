@@ -640,10 +640,15 @@ port 9201, never the live `:9210`); implement only endpoints that block OSB
       Open: #10 (`sort` carries the `_seq` tiebreak — needs a decision,
       deliberate since #52); remaining order differences are by design
       (newest-first for unsorted/scored queries, timestamp tie-break).
-- [ ] 17.3 (B3) `bench.sh`: pin OS image, results to
+- [x] 17.3 (B3) `bench.sh`: pin OS image, results to
       `bench-results/<date>-<sha>/`, `_refresh` instead of fixed sleep,
       3 runs → median, concurrent query mode, RSS/CPU sampler usable during
-      OSB runs
+      OSB runs. Done 2026-12-01: OS pinned to `3.8.0`; `rsearch-bench
+      query --runs N --concurrency C` (medians + per-run values + qps);
+      `scripts/bench-sample.sh` (`--pid`/`--container`, CSV, SIGTERM
+      stop) used by bench.sh and standalone during OSB; summary.md/json
+      + meta.json per run; no more `pkill -x rsearch` (fails on a busy
+      port instead). Smoke-tested both systems (identical hit counts).
 - [ ] 17.4 (B4) Full runs: OSB `http_logs`, `big5`, `compare`; bench.sh
       5k/10k eps; RSS/CPU during OSB ingest
 - [ ] 17.5 (B5) BENCHMARKS.md "v1.0.0" section (July numbers kept as
