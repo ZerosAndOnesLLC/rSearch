@@ -581,6 +581,7 @@ pub fn translate_query(
         "range" => translate_range(schema, body),
         "prefix" => translate_prefix(schema, body),
         "wildcard" => translate_wildcard(schema, body),
+        "regexp" => translate_regexp(schema, body),
         "exists" => translate_exists(schema, body),
         "match" => translate_match(index, schema, body, false),
         "match_phrase" => translate_match(index, schema, body, true),
@@ -591,8 +592,8 @@ pub fn translate_query(
         "simple_query_string" => translate_query_string(index, schema, body, dynamic_paths),
         other => Err(SearchError::BadRequest(format!(
             "unsupported query type '{other}' (supported: match_all, bool, term, terms, \
-             ids, range, prefix, wildcard, exists, match, match_phrase, query_string, \
-             simple_query_string)"
+             ids, range, prefix, wildcard, regexp, exists, match, match_phrase, \
+             query_string, simple_query_string)"
         ))),
     }
 }
@@ -1062,6 +1063,208 @@ fn translate_wildcard(schema: &MappedSchema, body: &Value) -> SearchResult<Box<d
     }
     let query = RegexQuery::from_pattern(&pattern, field)
         .map_err(|e| SearchError::BadRequest(format!("invalid wildcard pattern: {e}")))?;
+    Ok(Box::new(query))
+}
+
+/// Lucene `RegExp` syntax flags (`flags` on a `regexp` query): which
+/// optional operators are on. `ALL` is the default.
+#[derive(Clone, Copy)]
+struct RegexFlags {
+    intersection: bool,
+    empty: bool,
+    anystring: bool,
+    interval: bool,
+}
+
+impl RegexFlags {
+    fn parse(raw: Option<&str>) -> SearchResult<Self> {
+        let all = Self { intersection: true, empty: true, anystring: true, interval: true };
+        let Some(raw) = raw else { return Ok(all) };
+        let mut flags = Self { intersection: false, empty: false, anystring: false, interval: false };
+        for name in raw.split('|').map(str::trim).filter(|n| !n.is_empty()) {
+            match name.to_ascii_uppercase().as_str() {
+                "ALL" => flags = all,
+                "NONE" => {}
+                "INTERSECTION" => flags.intersection = true,
+                "EMPTY" => flags.empty = true,
+                "ANYSTRING" => flags.anystring = true,
+                "INTERVAL" => flags.interval = true,
+                // No longer an operator in Lucene 10 (OpenSearch 3).
+                "COMPLEMENT" => {}
+                other => {
+                    return Err(SearchError::BadRequest(format!("Unknown regexp flag [{other}]")));
+                }
+            }
+        }
+        Ok(flags)
+    }
+}
+
+/// Translate a Lucene `RegExp` pattern (OpenSearch's `regexp` syntax) into
+/// an equivalent Rust regex body. The two agree on `.`, `?`, `+`, `*`,
+/// `{n,m}`, `|`, groups and `[...]` classes; they differ where Lucene has
+/// operators Rust lacks (`@` any string, `#` the empty language, `"..."`
+/// literal strings, `<n-m>` numeric intervals) and where Rust has classes
+/// Lucene does not (`\d` is a literal `d` in Lucene).
+fn lucene_regex(pattern: &str, flags: RegexFlags) -> SearchResult<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            // An escaped character is always the literal character.
+            match chars.get(i + 1) {
+                Some(&next) => {
+                    push_regex_literal(&mut out, next);
+                    i += 2;
+                }
+                None => {
+                    return Err(SearchError::BadRequest(
+                        "invalid regexp: expected character after '\\'".into(),
+                    ));
+                }
+            }
+            continue;
+        }
+        if in_class {
+            match c {
+                ']' => {
+                    in_class = false;
+                    out.push(']');
+                }
+                '^' | '-' => out.push(c),
+                // Inside a class every other character is literal.
+                other => push_regex_literal(&mut out, other),
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                out.push('[');
+                if chars.get(i + 1) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+            }
+            '.' | '?' | '+' | '*' | '|' | '(' | ')' => out.push(c),
+            '{' => {
+                // A repeat bound: digits and a comma only.
+                let close = chars[i..].iter().position(|&x| x == '}').map(|p| i + p);
+                match close {
+                    Some(end) if chars[i + 1..end].iter().all(|x| x.is_ascii_digit() || *x == ',') => {
+                        out.extend(&chars[i..=end]);
+                        i = end;
+                    }
+                    _ => push_regex_literal(&mut out, c),
+                }
+            }
+            '@' if flags.anystring => out.push_str("(?s:.*)"),
+            '#' if flags.empty => out.push_str("(?:[^\\s\\S])"),
+            '&' if flags.intersection => {
+                return Err(SearchError::BadRequest(
+                    "regexp intersection (&) is not supported".into(),
+                ));
+            }
+            '"' => {
+                let close = chars[i + 1..].iter().position(|&x| x == '"').map(|p| i + 1 + p);
+                let Some(end) = close else {
+                    return Err(SearchError::BadRequest(
+                        "invalid regexp: unterminated string literal".into(),
+                    ));
+                };
+                out.push_str("(?:");
+                for &lit in &chars[i + 1..end] {
+                    push_regex_literal(&mut out, lit);
+                }
+                out.push(')');
+                i = end;
+            }
+            '<' if flags.interval => {
+                let close = chars[i..].iter().position(|&x| x == '>').map(|p| i + p);
+                let inner: Option<(u64, u64, usize)> = close.and_then(|end| {
+                    let body: String = chars[i + 1..end].iter().collect();
+                    let (lo, hi) = body.split_once('-')?;
+                    Some((lo.parse().ok()?, hi.parse().ok()?, end))
+                });
+                let Some((lo, hi, end)) = inner else {
+                    return Err(SearchError::BadRequest("invalid regexp: malformed <n-m> interval".into()));
+                };
+                let (lo, hi) = (lo.min(hi), lo.max(hi));
+                if hi - lo > 10_000 {
+                    return Err(SearchError::BadRequest(
+                        "regexp numeric intervals wider than 10000 values are not supported".into(),
+                    ));
+                }
+                let alternatives: Vec<String> = (lo..=hi).map(|n| n.to_string()).collect();
+                out.push_str("(?:");
+                out.push_str(&alternatives.join("|"));
+                out.push(')');
+                i = end;
+            }
+            other => push_regex_literal(&mut out, other),
+        }
+        i += 1;
+    }
+    if in_class {
+        return Err(SearchError::BadRequest("invalid regexp: unterminated character class".into()));
+    }
+    Ok(out)
+}
+
+/// `{"regexp": {"field": {"value": "s.*"}}}` (or the `{"field": "s.*"}`
+/// shorthand) — documents with an indexed term matching the Lucene regular
+/// expression, anchored to the whole term. Like `wildcard`, it runs as an
+/// automaton over the term dictionary, the value is not analyzed (on
+/// `text` fields it matches the lowercased tokens), and
+/// `case_insensitive` folds case. `flags` selects Lucene's optional
+/// operators; `max_determinized_states` and `rewrite` are accepted.
+fn translate_regexp(schema: &MappedSchema, body: &Value) -> SearchResult<Box<dyn Query>> {
+    let (name, spec) = single_field(body, "regexp")?;
+    let case_insensitive = case_insensitive_flag(spec, "regexp")?;
+    let value = spec.get("value").unwrap_or(spec);
+    let text = value
+        .as_str()
+        .ok_or_else(|| SearchError::BadRequest("regexp value must be a string".into()))?;
+    let flags = RegexFlags::parse(spec.get("flags").and_then(Value::as_str))?;
+    let body = lucene_regex(text, flags)?;
+
+    let mut pattern = String::from("(?s)");
+    let field = match resolve(schema, name) {
+        Resolved::Typed(field, FieldType::Keyword | FieldType::Text) => field,
+        Resolved::Typed(_, ty) => {
+            return Err(SearchError::BadRequest(format!(
+                "Can only use regexp queries on keyword and text fields - not on [{name}] which \
+                 is of type [{}]",
+                ty.as_str()
+            )));
+        }
+        Resolved::Timestamp(_) => {
+            return Err(SearchError::BadRequest(format!(
+                "Can only use regexp queries on keyword and text fields - not on [{name}] which \
+                 is of type [date]"
+            )));
+        }
+        Resolved::Dynamic(field, path) | Resolved::DynamicKeyword(Some(field), path) => {
+            push_dynamic_path_prefix(&mut pattern, field, &path)?;
+            field
+        }
+        Resolved::DynamicKeyword(None, _) => return Ok(empty_query()),
+    };
+    if case_insensitive {
+        pattern.push_str("(?i:");
+        pattern.push_str(&body);
+        pattern.push(')');
+    } else {
+        pattern.push_str("(?:");
+        pattern.push_str(&body);
+        pattern.push(')');
+    }
+    let query = RegexQuery::from_pattern(&pattern, field)
+        .map_err(|e| SearchError::BadRequest(format!("invalid regexp: {e}")))?;
     Ok(Box::new(query))
 }
 
@@ -2068,6 +2271,25 @@ mod tests {
         assert_eq!(response["r"]["buckets"][1]["from"], 100.5);
         assert_eq!(java_double(0.0005), "5.0E-4");
         assert_eq!(java_double(-3.25), "-3.25");
+    }
+
+    #[test]
+    fn lucene_regex_translates_to_rust() {
+        let all = RegexFlags::parse(None).unwrap();
+        let none = RegexFlags::parse(Some("NONE")).unwrap();
+        assert_eq!(lucene_regex("ker.*", all).unwrap(), "ker.*");
+        assert_eq!(lucene_regex("k@", all).unwrap(), "k(?s:.*)");
+        assert_eq!(lucene_regex("k@", none).unwrap(), "k@");
+        assert_eq!(lucene_regex("\"a.b\"c", all).unwrap(), "(?:a\\.b)c");
+        // `\d` is a literal d in Lucene, not a digit class.
+        assert_eq!(lucene_regex("\\d", all).unwrap(), "d");
+        assert_eq!(lucene_regex("v<1-3>", all).unwrap(), "v(?:1|2|3)");
+        assert_eq!(lucene_regex("[a-k]+x{2,3}", all).unwrap(), "[a-k]+x{2,3}");
+        // `~` is a plain character in OpenSearch 3 (Lucene 10).
+        assert_eq!(lucene_regex("a~b", all).unwrap(), "a~b");
+        assert!(lucene_regex("a&b", all).is_err());
+        assert!(lucene_regex("[ab", all).is_err());
+        assert!(RegexFlags::parse(Some("BOGUS")).is_err());
     }
 
     #[test]

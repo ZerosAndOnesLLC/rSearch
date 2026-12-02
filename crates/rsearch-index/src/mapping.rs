@@ -76,7 +76,9 @@ impl FieldType {
             // Common ES numeric aliases collapse onto our two numerics.
             "long" | "integer" | "short" | "byte" => Ok(Self::Long),
             "double" | "float" | "half_float" => Ok(Self::Double),
-            "text" => Ok(Self::Text),
+            // OpenSearch's position-less text: rSearch indexes it as
+            // `text` (phrases still work, as they do there).
+            "text" | "match_only_text" => Ok(Self::Text),
             "boolean" => Ok(Self::Boolean),
             "date" => Ok(Self::Date),
             "ip" => Ok(Self::Ip),

@@ -298,6 +298,10 @@ async fn nodes(state: AppState, segments: Vec<String>) -> Response {
         });
         if stats {
             node["timestamp"] = json!(now_ms);
+            // rSearch runs no JVM: no collectors, no pools. The block is
+            // present because OpenSearch clients (OpenSearch Benchmark's
+            // GC summary) index into it unconditionally.
+            node["jvm"] = json!({"gc": {"collectors": {}}, "mem": {"pools": {}}});
         } else {
             node["version"] = json!("7.17.0");
             node["rsearch_version"] = json!(env!("CARGO_PKG_VERSION"));
@@ -362,9 +366,16 @@ fn index_stats_block(docs: i64, bytes: i64, splits: i64, merging: u64) -> Value 
     })
 }
 
+/// `_stats` query parameters rSearch honors.
+#[derive(serde::Deserialize, Default)]
+pub struct StatsParams {
+    level: Option<String>,
+}
+
 /// `_stats` over the indices an expression names: per index and summed
-/// under `_all`. A missing concrete index is a 404.
-async fn stats(state: AppState, expression: &str) -> Response {
+/// under `_all`; `level=shards` adds each index's one primary "shard".
+/// A missing concrete index is a 404.
+async fn stats(state: AppState, expression: &str, params: StatsParams) -> Response {
     let streams = match state.metastore.list_streams().await {
         Ok(streams) => streams,
         Err(e) => return internal(e),
@@ -398,10 +409,13 @@ async fn stats(state: AppState, expression: &str) -> Response {
         splits += s;
         merges += m;
         let block = index_stats_block(d, b, s, m);
-        indices.insert(
-            target.name.clone(),
-            json!({"uuid": target.id.to_string(), "primaries": block.clone(), "total": block}),
-        );
+        let mut entry = json!({"uuid": target.id.to_string(), "primaries": block.clone(), "total": block.clone()});
+        if params.level.as_deref() == Some("shards") {
+            let mut shard = block;
+            shard["routing"] = json!({"state": "STARTED", "primary": true, "node": state.node_id});
+            entry["shards"] = json!({"0": [shard]});
+        }
+        indices.insert(target.name.clone(), entry);
     }
     let all = index_stats_block(docs, bytes, splits, merges);
     let shards = targets.len();
@@ -413,27 +427,36 @@ async fn stats(state: AppState, expression: &str) -> Response {
     .into_response()
 }
 
-/// GET /_stats and /_stats/{metric}
-pub async fn stats_all(State(state): State<AppState>) -> Response {
-    stats(state, "_all").await
+/// GET /_stats
+pub async fn stats_all(State(state): State<AppState>, Query(params): Query<StatsParams>) -> Response {
+    stats(state, "_all", params).await
 }
 
 /// GET /_stats/{metric}
-pub async fn stats_all_metric(State(state): State<AppState>, Path(_metric): Path<String>) -> Response {
-    stats(state, "_all").await
+pub async fn stats_all_metric(
+    State(state): State<AppState>,
+    Path(_metric): Path<String>,
+    Query(params): Query<StatsParams>,
+) -> Response {
+    stats(state, "_all", params).await
 }
 
 /// GET /{index}/_stats
-pub async fn stats_index(State(state): State<AppState>, Path(index): Path<String>) -> Response {
-    stats(state, &index).await
+pub async fn stats_index(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    Query(params): Query<StatsParams>,
+) -> Response {
+    stats(state, &index, params).await
 }
 
 /// GET /{index}/_stats/{metric}
 pub async fn stats_index_metric(
     State(state): State<AppState>,
     Path((index, _metric)): Path<(String, String)>,
+    Query(params): Query<StatsParams>,
 ) -> Response {
-    stats(state, &index).await
+    stats(state, &index, params).await
 }
 
 // ---- _forcemerge ----

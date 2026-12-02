@@ -74,6 +74,14 @@ eq "field -> object on update" "$(rc "$(curl -s -XPUT "$U/objmap/_mapping" -H "$
 eq "field and object on create" "$(rc "$(curl -s -XPUT "$U/bad1" -H "$J" -d '{"mappings":{"properties":{"a":{"type":"keyword"},"a.b":{"type":"keyword"}}}}')")" \
   '{"reason":"Failed to parse mapping [_doc]: mapper [a] cannot be changed from type [keyword] to [ObjectMapper]","type":"mapper_parsing_exception"}'
 
+say "  match_only_text is accepted as text and echoed as declared"
+curl -s -XPUT "$U/mot" -H "$J" -d '{"mappings":{"properties":{"message":{"type":"match_only_text"}}}}' >/dev/null
+curl -s -XPOST "$U/mot/_doc?refresh=true" -H "$J" -d '{"@timestamp":"2023-01-01T00:00:00Z","message":"monkey jackal bear"}' >/dev/null
+curl -s -XPOST "$U/mot/_refresh" >/dev/null
+eq "match_only_text matches" "$(count mot '{"match":{"message":"jackal"}}')" "1"
+eq "match_only_text phrase" "$(count mot '{"match_phrase":{"message":"jackal bear"}}')" "1"
+eq "match_only_text echoed" "$(curl -s "$U/mot/_mapping" | jq -r .mot.mappings.properties.message.type)" "match_only_text"
+
 say "  an index template's object mappings apply to auto-created indices"
 curl -s -XPUT "$U/_index_template/tpl-obj" -H "$J" -d '{"index_patterns":["tobj-*"],"template":{"mappings":{"properties":{
   "svc":{"properties":{"name":{"type":"keyword"},"port":{"type":"long"}}}}}}}' >/dev/null
@@ -92,6 +100,8 @@ eq "_nodes info" "$(curl -s "$U/_nodes/_all" | jq -c '[._nodes.total, (.nodes | 
   '[1,"osb-1",["cluster_manager","data","ingest"]]'
 eq "_nodes stats" "$(curl -s "$U/_nodes/stats/_all" | jq -c '[._nodes.successful, (.nodes | to_entries[0].value.timestamp | type)]')" \
   '[1,"number"]'
+eq "_nodes stats has the jvm block OpenSearch clients index into" \
+  "$(curl -s "$U/_nodes/stats" | jq -c '.nodes | to_entries[0].value.jvm')" '{"gc":{"collectors":{}},"mem":{"pools":{}}}'
 eq "_nodes/_local" "$(curl -s "$U/_nodes/_local" | jq -c '.nodes | keys')" '["osb-1"]'
 eq "_nodes/nope" "$(curl -s "$U/_nodes/nope/stats" | jq -c '._nodes.total')" '0'
 
@@ -113,6 +123,7 @@ eq "bad wait_for_status" "$(curl -s "$U/_cluster/health?wait_for_status=blue" | 
 say "  _stats, _forcemerge and _cat/indices"
 eq "index _stats" "$(curl -s "$U/objmap/_stats" | jq -c '[._shards.successful, (.indices | keys), .indices.objmap.primaries.docs]')" \
   '[1,["objmap"],{"count":1,"deleted":0}]'
+eq "_stats level=shards" "$(curl -s "$U/objmap/_stats?level=shards" | jq -c '.indices.objmap.shards["0"][0] | [.routing.primary, .docs.count]')" '[true,1]'
 eq "_all/_stats/_all merges.current" "$(curl -s "$U/_all/_stats/_all" | jq -c '._all.total.merges.current')" '0'
 eq "_stats on a missing index" "$(curl -s "$U/missing/_stats" | jq -c '[.status, .error.type]')" '[404,"index_not_found_exception"]'
 eq "_forcemerge" "$(curl -s -XPOST "$U/objmap/_forcemerge" | jq -c ._shards)" '{"failed":0,"successful":1,"total":1}'
@@ -187,6 +198,28 @@ AK=$(aq '{"size":0,"aggs":{"c":{"composite":{"size":2,"sources":[{"d":{"date_his
 eq "page 1 after_key" "$AK" '{"d":1677632400000,"s":"s1"}'
 eq "page 2 continues past it" "$(aq "{\"size\":0,\"aggs\":{\"c\":{\"composite\":{\"size\":2,\"after\":$AK,\"sources\":[{\"d\":{\"date_histogram\":{\"field\":\"@timestamp\",\"calendar_interval\":\"1h\"}}},{\"s\":{\"terms\":{\"field\":\"svc\"}}}]}}}}" | jq -c '[.aggregations.c.buckets[].key]')" \
   '[{"d":1677636000000,"s":"s2"},{"d":1677639600000,"s":"s0"}]'
+
+##########################################################################
+say "D. search_after takes a date string for the timestamp sort"
+eq "desc after a date string" \
+  "$(aq '{"size":2,"sort":[{"@timestamp":"desc"}],"search_after":["2023-03-02T00:00:00.000Z"]}' | jq -c '[.hits.hits[]._source["@timestamp"]]')" \
+  '["2023-03-01T05:20:00Z","2023-03-01T04:16:00Z"]'
+eq "asc after a date string" \
+  "$(aq '{"size":2,"sort":[{"@timestamp":"asc"}],"search_after":["2023-03-01T05:20:00Z"]}' | jq -c '[.hits.hits[]._source["@timestamp"]]')" \
+  '["2023-03-02T00:24:00Z","2023-03-02T01:28:00Z"]'
+say "D2. regexp queries (Lucene syntax)"
+rx() { curl -s "$U/aggs/_count" -H "$J" -d "{\"query\":{\"regexp\":$1}}" | jq -c '.count // [.status, .error.root_cause[0].reason]'; }
+eq "regexp on keyword" "$(rx '{"svc":"s[01]"}')" "8"
+eq "regexp alternation" "$(rx '{"svc":"(s0|s2)"}')" "8"
+eq "regexp case_insensitive" "$(rx '{"svc":{"value":"S1","case_insensitive":true}}')" "4"
+eq "regexp @ any string" "$(rx '{"svc":"s@"}')" "12"
+eq "regexp flags NONE makes @ literal" "$(rx '{"svc":{"value":"s@","flags":"NONE"}}')" "0"
+eq "regexp numeric interval" "$(rx '{"svc":"s<1-2>"}')" "8"
+eq "regexp on text matches terms" "$(rx '{"msg":"hel+o"}')" "12"
+eq "regexp on a long field" "$(rx '{"n":"1.*"}')" \
+  '[400,"Can only use regexp queries on keyword and text fields - not on [n] which is of type [long]"]'
+eq "an unparseable cursor is a 400" \
+  "$(aq '{"size":2,"sort":[{"@timestamp":"asc"}],"search_after":["soon"]}' | jq -c .status)" '400'
 
 #@@NEXT@@
 

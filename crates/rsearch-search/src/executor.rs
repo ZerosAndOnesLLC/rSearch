@@ -193,7 +193,14 @@ impl SearchRequest {
                         })
                         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                 };
+                // A date string is read the way the timestamp field parses
+                // one, as OpenSearch accepts for a date sort.
                 let timestamp_millis = as_i64(&vals[0])
+                    .or_else(|| {
+                        vals[0]
+                            .as_str()
+                            .and_then(rsearch_index::parse_date_string)
+                    })
                     .ok_or_else(|| {
                         SearchError::BadRequest(
                             "search_after[0] must be the timestamp sort value (epoch millis)"
@@ -1504,6 +1511,14 @@ mod tests {
 
         // The timestamp is NOT unit-heuristic rescaled: small sort values
         // page as-is.
+        // A date string, as OpenSearch accepts for a date sort.
+        let parsed = SearchRequest::parse(
+            "logs",
+            &json!({"search_after": ["2023-01-01T23:59:58.000Z"]}),
+        )
+        .unwrap();
+        assert_eq!(parsed.search_after.unwrap().timestamp_millis, 1_672_617_598_000);
+        assert!(SearchRequest::parse("logs", &json!({"search_after": ["yesterday-ish"]})).is_err());
         let parsed = SearchRequest::parse("logs", &json!({"search_after": [1000, -1]})).unwrap();
         assert_eq!(parsed.search_after.unwrap().timestamp_millis, 1000);
         assert_eq!(parsed.search_after.unwrap().seq, Some(-1));
