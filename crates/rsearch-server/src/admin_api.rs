@@ -15,33 +15,103 @@ fn err(status: StatusCode, reason: &str) -> Response {
         .into_response()
 }
 
+/// `_cat/indices` columns: OpenSearch's, then rSearch's own.
+const CAT_INDICES_COLUMNS: &[&str] = &[
+    "health", "status", "index", "uuid", "pri", "rep", "docs.count", "docs.deleted",
+    "store.size", "pri.store.size", "splits", "retention_hours", "mode",
+];
+
+/// A byte count the way OpenSearch's `_cat` APIs print it: the largest
+/// unit it reaches, at most one decimal (`225b`, `6.3kb`, `1gb`).
+pub(crate) fn human_bytes(bytes: i64) -> String {
+    const UNITS: [(&str, f64); 5] = [
+        ("pb", 1125899906842624.0),
+        ("tb", 1099511627776.0),
+        ("gb", 1073741824.0),
+        ("mb", 1048576.0),
+        ("kb", 1024.0),
+    ];
+    let b = bytes.max(0) as f64;
+    for (unit, size) in UNITS {
+        if b >= size {
+            let value = (b / size * 10.0).round() / 10.0;
+            return if value.fract() == 0.0 {
+                format!("{}{unit}", value as i64)
+            } else {
+                format!("{value:.1}{unit}")
+            };
+        }
+    }
+    format!("{}b", bytes.max(0))
+}
+
 /// GET /_cat/indices — streams with published doc/size stats.
-pub async fn cat_indices(State(state): State<AppState>) -> Response {
-    let catalog = match state.cached_catalog().await {
-        Ok(catalog) => catalog,
+///
+/// JSON stays the default for a bare request (the bundled UI reads it);
+/// `format`, `h` and `v` work as in OpenSearch.
+pub async fn cat_indices(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<crate::cat_api::CatParams>,
+) -> Response {
+    cat_indices_for(state, "_all", params).await
+}
+
+/// GET /_cat/indices/{index} — a missing concrete index is a 404; a
+/// wildcard matching nothing is an empty list.
+pub async fn cat_indices_named(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<crate::cat_api::CatParams>,
+) -> Response {
+    cat_indices_for(state, &index, params).await
+}
+
+async fn cat_indices_for(state: AppState, expression: &str, mut params: crate::cat_api::CatParams) -> Response {
+    let streams = match state.metastore.list_streams().await {
+        Ok(streams) => streams,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    match state.metastore.stream_stats().await {
-        Ok(stats) => Json(
-            stats
-                .into_iter()
-                .map(|s| {
-                    json!({
-                        "index": s.name,
-                        "health": "green",
-                        "status": if catalog.is_closed(&s.name) { "close" } else { "open" },
-                        "docs.count": s.doc_count.to_string(),
-                        "store.size": format!("{}kb", s.size_bytes / 1024),
-                        "splits": s.split_count,
-                        "retention_hours": s.retention_hours,
-                        "mode": s.mode,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    let aliases = match state.cached_aliases().await {
+        Ok(aliases) => aliases,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let targets = match crate::refresh_api::resolve_targets(&streams, &aliases, expression, true) {
+        Ok(targets) => targets,
+        Err(missing) => return crate::search_api::index_not_found(&missing),
+    };
+    let stats: std::collections::HashMap<String, rsearch_metastore::StreamStats> =
+        match state.metastore.stream_stats().await {
+            Ok(stats) => stats.into_iter().map(|s| (s.name.clone(), s)).collect(),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+    let rows: Vec<Vec<Option<String>>> = targets
+        .iter()
+        .map(|stream| {
+            let s = stats.get(&stream.name);
+            let size = human_bytes(s.map_or(0, |s| s.size_bytes));
+            vec![
+                Some("green".to_string()),
+                Some(if stream.closed { "close" } else { "open" }.to_string()),
+                Some(stream.name.clone()),
+                Some(stream.id.to_string()),
+                Some("1".to_string()),
+                Some("0".to_string()),
+                Some(s.map_or(0, |s| s.doc_count).to_string()),
+                Some("0".to_string()),
+                Some(size.clone()),
+                Some(size),
+                Some(s.map_or(0, |s| s.split_count).to_string()),
+                stream.retention_hours.map(|h| h.to_string()),
+                Some(stream.mode.clone()),
+            ]
+        })
+        .collect();
+    // A bare request keeps rSearch's JSON default (the UI reads it); asking
+    // for headers (`?v`) means the text table, as in OpenSearch.
+    if params.format.is_none() && params.v.is_none() {
+        params.format = Some("json".to_string());
     }
+    crate::cat_api::render(CAT_INDICES_COLUMNS, rows, &params)
 }
 
 /// GET /_rsearch/routing_rules
@@ -233,5 +303,20 @@ pub async fn set_safe_mode(
             Json(json!({"acknowledged": true, "safe_mode": on})).into_response()
         }
         Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_bytes;
+
+    #[test]
+    fn byte_sizes_print_like_opensearch_cat() {
+        assert_eq!(human_bytes(225), "225b");
+        assert_eq!(human_bytes(1024), "1kb");
+        assert_eq!(human_bytes(6499), "6.3kb");
+        assert_eq!(human_bytes(5 * 1048576 + 1048576 / 2), "5.5mb");
+        assert_eq!(human_bytes(1073741824), "1gb");
+        assert_eq!(human_bytes(-5), "0b");
     }
 }

@@ -83,6 +83,48 @@ curl -s -XPOST "$U/tobj-1/_refresh" >/dev/null
 eq "template keyword in nested doc" "$(count tobj-1 '{"term":{"svc.name":"API"}}')" "1"
 eq "template long coerced in nested doc" "$(count tobj-1 '{"range":{"svc.port":{"gt":8000}}}')" "1"
 
+##########################################################################
+say "B. cluster/admin endpoints OpenSearch Benchmark calls"
+eq "GET / carries build fields" \
+  "$(curl -s "$U/" | jq -c '.version | [(.build_hash | length > 0), (.build_date | length > 0), .build_snapshot, .number]')" \
+  '[true,true,false,"7.17.0"]'
+eq "_nodes info" "$(curl -s "$U/_nodes/_all" | jq -c '[._nodes.total, (.nodes | to_entries[0].value | .name, .roles)]')" \
+  '[1,"osb-1",["cluster_manager","data","ingest"]]'
+eq "_nodes stats" "$(curl -s "$U/_nodes/stats/_all" | jq -c '[._nodes.successful, (.nodes | to_entries[0].value.timestamp | type)]')" \
+  '[1,"number"]'
+eq "_nodes/_local" "$(curl -s "$U/_nodes/_local" | jq -c '.nodes | keys')" '["osb-1"]'
+eq "_nodes/nope" "$(curl -s "$U/_nodes/nope/stats" | jq -c '._nodes.total')" '0'
+
+say "  index-level health waits for the index and the status"
+eq "health/index green" \
+  "$(curl -s "$U/_cluster/health/objmap?wait_for_status=green&wait_for_no_relocating_shards=true&timeout=5s" | jq -c '[.status, .timed_out, .active_primary_shards]')" \
+  '["green",false,1]'
+eq "health/missing times out with 408" \
+  "$(curl -s -o /dev/null -w '%{http_code}' "$U/_cluster/health/missing?timeout=500ms")" "408"
+eq "health/missing body" "$(curl -s "$U/_cluster/health/missing?timeout=500ms" | jq -c '[.status, .timed_out]')" '["red",true]'
+( pause 1; curl -s -XPUT "$U/late" >/dev/null ) &
+LATE=$!
+eq "health waits for an index created meanwhile" \
+  "$(curl -s "$U/_cluster/health/late?timeout=10s" | jq -c '[.status, .timed_out]')" '["green",false]'
+wait "$LATE"
+eq "wait_for_nodes" "$(curl -s "$U/_cluster/health?wait_for_nodes=%3E%3D1&timeout=2s" | jq -r .timed_out)" "false"
+eq "bad wait_for_status" "$(curl -s "$U/_cluster/health?wait_for_status=blue" | jq -r .error.type)" "illegal_argument_exception"
+
+say "  _stats, _forcemerge and _cat/indices"
+eq "index _stats" "$(curl -s "$U/objmap/_stats" | jq -c '[._shards.successful, (.indices | keys), .indices.objmap.primaries.docs]')" \
+  '[1,["objmap"],{"count":1,"deleted":0}]'
+eq "_all/_stats/_all merges.current" "$(curl -s "$U/_all/_stats/_all" | jq -c '._all.total.merges.current')" '0'
+eq "_stats on a missing index" "$(curl -s "$U/missing/_stats" | jq -c '[.status, .error.type]')" '[404,"index_not_found_exception"]'
+eq "_forcemerge" "$(curl -s -XPOST "$U/objmap/_forcemerge" | jq -c ._shards)" '{"failed":0,"successful":1,"total":1}'
+eq "_forcemerge on a missing index" "$(curl -s -XPOST "$U/missing/_forcemerge" | jq -c .status)" '404'
+eq "_cat/indices/{index} json with h" "$(curl -s "$U/_cat/indices/objmap?format=json&h=index%2Cdocs.count" | jq -cS .)" \
+  '[{"docs.count":"1","index":"objmap"}]'
+eq "_cat/indices/{index} text with v" "$(curl -s "$U/_cat/indices/objmap?v&h=index,docs.count" | tr -s ' ' | tr '\n' '|')" \
+  'index docs.count|objmap 1|'
+eq "_cat/indices missing index" "$(curl -s "$U/_cat/indices/missing?format=json" | jq -c .status)" '404'
+eq "_cat/indices glob matching nothing" "$(curl -s "$U/_cat/indices/nomatch-*?format=json")" '[]'
+eq "_cat/indices bare keeps JSON" "$(curl -s "$U/_cat/indices" | jq -r '.[] | select(.index=="objmap") | .mode')" 'log'
+
 #@@NEXT@@
 
 say "PASS: OpenSearch Benchmark parity (Phase 17)"

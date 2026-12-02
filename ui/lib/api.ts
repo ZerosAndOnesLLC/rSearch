@@ -60,8 +60,9 @@ export async function rq<T = unknown>(
 export interface StreamInfo {
   index: string;
   "docs.count": string;
-  splits: number;
-  retention_hours: number | null;
+  // `_cat` values are strings, as in OpenSearch.
+  splits: string;
+  retention_hours: string | null;
 }
 
 export interface Hit {

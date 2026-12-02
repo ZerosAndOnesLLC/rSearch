@@ -39,6 +39,12 @@ pub struct ControlMetrics {
     pub tombstones_pending: AtomicU64,
     /// Objects deleted because their placement rows had no split row (#50).
     pub stray_objects_deleted: AtomicU64,
+    /// Merges this node is running right now, by index name (OpenSearch's
+    /// `merges.current` in `_stats`).
+    pub merges_running: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Wakes the control loop before its next interval, so a
+    /// `_forcemerge` gets a merge pass now instead of at the next tick.
+    pub wake: tokio::sync::Notify,
 }
 
 fn counter(out: &mut String, name: &str, help: &str, value: u64) {

@@ -1540,6 +1540,11 @@ pub async fn root(State(state): State<AppState>) -> Json<Value> {
             "number": "7.17.0",
             "build_flavor": "default",
             "build_type": "tar",
+            // Present in every 7.x/OpenSearch answer; OpenSearch Benchmark
+            // fails without `build_hash`. rSearch's own commit and date.
+            "build_hash": env!("RSEARCH_BUILD_HASH"),
+            "build_date": env!("RSEARCH_BUILD_DATE"),
+            "build_snapshot": false,
             "rsearch_version": env!("CARGO_PKG_VERSION"),
             "lucene_version": "8.11.1",
             "minimum_wire_compatibility_version": "6.8.0",

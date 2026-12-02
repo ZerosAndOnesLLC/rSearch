@@ -177,6 +177,15 @@ enum Action {
 }
 
 /// Classify a request path+method into the action it needs.
+/// A path's index segment as a stream scope when it names exactly one
+/// concrete index; None (global access) for globs, lists and `_all`.
+fn single_index(segment: &str) -> Option<String> {
+    let concrete = !segment.is_empty()
+        && !segment.starts_with('_')
+        && !segment.contains(['*', ',', '?']);
+    concrete.then(|| segment.to_string())
+}
+
 fn classify(method: &str, path: &str) -> Action {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segments.as_slice()) {
@@ -239,7 +248,20 @@ fn classify(method: &str, path: &str) -> Action {
             Action::Ingest(Some(index.to_string()))
         }
 
-        ("GET", ["_cat", ..]) | ("GET", ["_rsearch", "stats"]) => Action::Search(None),
+        // Index-level health, index stats and `_forcemerge` scope to the
+        // stream only when the path names one concrete index: these
+        // handlers do not re-check what a glob or list expands to, so an
+        // expression needs global access. `_forcemerge` asks for a merge
+        // pass — the write side's level, as `_refresh` is.
+        ("GET", ["_cluster", "health", index]) | ("GET", [index, "_stats", ..]) => {
+            Action::Search(single_index(index))
+        }
+        ("GET", ["_stats", ..]) => Action::Search(None),
+        ("POST", ["_forcemerge"]) => Action::Ingest(None),
+        ("POST", [index, "_forcemerge"]) => Action::Ingest(single_index(index)),
+        ("GET", ["_cat", ..]) | ("GET", ["_rsearch", "stats"]) | ("GET", ["_nodes", ..]) => {
+            Action::Search(None)
+        }
         // Alias reads (16.2). The all-index forms need global search
         // access; alias writes fall through to admin.
         ("GET" | "HEAD", ["_alias" | "_aliases", ..]) => Action::Search(None),
@@ -518,6 +540,26 @@ mod tests {
             Action::Search(Some("app-logs".into()))
         );
         assert_eq!(classify("GET", "/_cat/indices"), Action::Search(None));
+        assert_eq!(classify("GET", "/_cat/indices/app-logs"), Action::Search(None));
+        assert_eq!(classify("GET", "/_nodes/stats/_all"), Action::Search(None));
+        assert_eq!(classify("GET", "/_stats"), Action::Search(None));
+        assert_eq!(classify("GET", "/_all/_stats/_all"), Action::Search(None));
+        assert_eq!(classify("GET", "/app-*/_stats"), Action::Search(None));
+        assert_eq!(
+            classify("GET", "/app-logs/_stats"),
+            Action::Search(Some("app-logs".into()))
+        );
+        assert_eq!(
+            classify("GET", "/_cluster/health/app-logs"),
+            Action::Search(Some("app-logs".into()))
+        );
+        assert_eq!(classify("GET", "/_cluster/health/a,b"), Action::Search(None));
+        assert_eq!(classify("GET", "/_cluster/health"), Action::Open);
+        assert_eq!(
+            classify("POST", "/app-logs/_forcemerge"),
+            Action::Ingest(Some("app-logs".into()))
+        );
+        assert_eq!(classify("POST", "/_forcemerge"), Action::Ingest(None));
         assert_eq!(classify("POST", "/_refresh"), Action::Ingest(None));
         assert_eq!(
             classify("GET", "/app-logs/_refresh"),
