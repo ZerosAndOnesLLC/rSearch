@@ -62,3 +62,8 @@ git push origin v<version>
 ```
 
 Then create the GitHub release from the tag with the changelog highlights.
+
+Publishing the release as stable triggers `.github/workflows/discord-release.yml`,
+which posts the changes since the previous stable release to Discord.
+Pre-releases aren't announced. The webhook is the `DISCORD_RELEASE_WEBHOOK`
+repo secret; to re-announce a release, run the workflow manually with its tag.
